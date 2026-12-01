@@ -3,9 +3,11 @@ import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import {
+  chmod,
   lstat,
   mkdtemp,
   mkdir,
+  readdir,
   readFile,
   rm,
   writeFile,
@@ -16,6 +18,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
+  createPosixProcessTable,
   POSIX_OWNERSHIP_POLL_INTERVAL_MS,
   PosixOwnedProcessTracker,
   readReusableNextDevLock,
@@ -32,6 +35,7 @@ const realChromiumFixturePath = path.join(
   'fixtures/real-chromium-failure.mjs',
 )
 const isPosix = process.platform !== 'win32'
+const isLinux = process.platform === 'linux'
 
 async function assertWindowsContainmentRefusal() {
   let spawned = false
@@ -292,7 +296,61 @@ function parsePosixProcesses(stdout) {
   return processes
 }
 
+function hasErrorCode(error, codes) {
+  return Boolean(error)
+    && typeof error === 'object'
+    && 'code' in error
+    && codes.includes(error.code)
+}
+
+function joinNulSeparated(buffer) {
+  return buffer.toString('latin1').split('\0').filter(Boolean).join(' ')
+}
+
+// procps-ng rejects the BSD `ps -AxwwE` flags, so the Linux oracle reads the
+// same fields from procfs and appends the environment like BSD `ps -E`.
+async function readLinuxProcesses({ includeEnvironment }) {
+  const processes = new Map()
+  for (const name of await readdir('/proc')) {
+    if (!/^\d+$/.test(name)) continue
+    const processDirectory = path.join('/proc', name)
+    try {
+      const [stat, status, commandLine] = await Promise.all([
+        readFile(path.join(processDirectory, 'stat'), 'utf8'),
+        readFile(path.join(processDirectory, 'status'), 'utf8'),
+        readFile(path.join(processDirectory, 'cmdline')),
+      ])
+      let environment = ''
+      if (includeEnvironment) {
+        try {
+          environment = joinNulSeparated(
+            await readFile(path.join(processDirectory, 'environ')),
+          )
+        } catch (error) {
+          if (!hasErrorCode(error, ['ENOENT', 'ESRCH', 'EACCES', 'EPERM'])) throw error
+        }
+      }
+      const fields = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)
+      const entry = {
+        pid: Number(name),
+        ppid: Number(fields[1]),
+        pgid: Number(fields[2]),
+        uid: Number(status.match(/^Uid:\s+\d+\s+(\d+)/m)[1]),
+        startedAt: `boot+${fields[19]}ticks`,
+        command: [joinNulSeparated(commandLine), environment]
+          .filter(Boolean)
+          .join(' '),
+      }
+      processes.set(entry.pid, entry)
+    } catch (error) {
+      if (!hasErrorCode(error, ['ENOENT', 'ESRCH'])) throw error
+    }
+  }
+  return processes
+}
+
 async function readPosixProcesses({ includeEnvironment = false } = {}) {
+  if (isLinux) return readLinuxProcesses({ includeEnvironment })
   const args = includeEnvironment
     ? ['-AxwwE', '-o', 'pid=,ppid=,pgid=,uid=,lstart=,command=']
     : ['-Axww', '-o', 'pid=,ppid=,pgid=,uid=,lstart=,command=']
@@ -2221,5 +2279,219 @@ test('reuses a live Next lock only when its endpoint carries the Travelback mark
     assert.deepEqual(valid, { pid: process.pid, port: 3099 })
   } finally {
     await rm(workingDirectory, { recursive: true, force: true })
+  }
+})
+
+test('macOS process tables keep the BSD ps commands and environment marker parsing', async () => {
+  const marker = 'TRAVELBACK_E2E_OWNER=bsd-marker'
+  const calls = []
+  const table = createPosixProcessTable({
+    platform: 'darwin',
+    procRoot: '/must-not-be-read',
+    async runPs(args) {
+      calls.push(args)
+      if (args[0] === '-p') {
+        if (args[1].startsWith('1000,')) throw new Error('injected chunk failure')
+        return args[1]
+          .split(',')
+          .map(pid => `${pid} 1 ${pid} 501 Thu Jul 23 18:00:00 2026`)
+          .join('\n')
+      }
+      return [
+        '  501     1   501   501 Thu Jul 23 18:00:00 2026 node root.mjs PATH=/bin TRAVELBACK_E2E_OWNER=bsd-marker',
+        '  502   501   501   501 Thu Jul 23 18:00:01 2026 node child.mjs PATH=/bin',
+        '  503     1   503     0 Thu Jul 23 18:00:02 2026',
+      ].join('\n')
+    },
+  })
+
+  const markers = await table.readMarkerSnapshot(marker)
+  assert.deepEqual(calls[0], ['-AxwwE', '-o', 'pid=,ppid=,pgid=,uid=,lstart=,command='])
+  assert.deepEqual(markers.get(501), {
+    pid: 501,
+    ppid: 1,
+    pgid: 501,
+    uid: 501,
+    startedAt: 'Thu Jul 23 18:00:00 2026',
+    owned: true,
+  })
+  assert.equal(markers.get(502).owned, false)
+  assert.equal(markers.get(503).owned, false)
+
+  const topology = await table.readTopologySnapshot()
+  assert.deepEqual(calls[1], ['-axo', 'pid=,ppid=,pgid=,uid=,lstart='])
+  assert.deepEqual([...topology.keys()], [501, 502, 503])
+  assert.equal([...topology.values()].some(entry => entry.owned), false)
+
+  const pids = Array.from({ length: 129 }, (_, index) => 1000 + index)
+  const identities = await table.readIdentities([...pids.slice(1), pids[0]])
+  assert.deepEqual(calls.slice(2).map(([flag, , ...rest]) => [flag, ...rest]), [
+    ['-p', '-o', 'pid=,ppid=,pgid=,uid=,lstart='],
+    ['-p', '-o', 'pid=,ppid=,pgid=,uid=,lstart='],
+  ])
+  assert.deepEqual(calls.slice(2).map(args => args[1].split(',').length), [128, 1])
+  assert.equal(identities.errors.length, 0)
+  assert.equal(identities.snapshot.size, 129)
+
+  const failedChunk = await table.readIdentities(pids)
+  assert.equal(failedChunk.errors.length, 1)
+  assert.match(failedChunk.errors[0].message, /injected chunk failure/)
+  assert.deepEqual([...failedChunk.snapshot.keys()], [1128])
+})
+
+async function writeFakeProcfsProcess(procRoot, pid, {
+  stat,
+  status,
+  environ,
+} = {}) {
+  const processDirectory = path.join(procRoot, String(pid))
+  await mkdir(processDirectory, { recursive: true })
+  if (stat !== undefined) await writeFile(path.join(processDirectory, 'stat'), stat)
+  if (status !== undefined) await writeFile(path.join(processDirectory, 'status'), status)
+  if (environ !== undefined) {
+    await writeFile(path.join(processDirectory, 'environ'), environ.join('\0') + '\0')
+  }
+  return processDirectory
+}
+
+function fakeProcfsStat(pid, command, { ppid, pgid, startTicks }) {
+  // Fields 3-22 per proc_pid_stat(5); field 22 is the start time in ticks.
+  const middle = Array.from({ length: 16 }, (_, index) => String(index + 10))
+  return `${pid} (${command}) S ${ppid} ${pgid} ${middle.join(' ')} ${startTicks} 4096 12\n`
+}
+
+function fakeProcfsStatus({ realUid, effectiveUid }) {
+  return [
+    'Name:\tnode',
+    'State:\tS (sleeping)',
+    `Uid:\t${realUid}\t${effectiveUid}\t${effectiveUid}\t${effectiveUid}`,
+    'Gid:\t20\t20\t20\t20',
+    '',
+  ].join('\n')
+}
+
+test('Linux process tables read exact procfs identities and environment markers', async () => {
+  const procRoot = await mkdtemp(path.join(os.tmpdir(), 'travelback-procfs-'))
+  const marker = 'TRAVELBACK_E2E_OWNER=procfs-marker'
+  try {
+    await mkdir(path.join(procRoot, 'self'))
+    await writeFile(path.join(procRoot, 'uptime'), '1.00 1.00\n')
+    await writeFakeProcfsProcess(procRoot, 700, {
+      stat: fakeProcfsStat(700, 'odd (name) x', { ppid: 1, pgid: 700, startTicks: 123_456 }),
+      status: fakeProcfsStatus({ realUid: 0, effectiveUid: 501 }),
+      environ: ['PATH=/bin', marker, 'HOME=/tmp'],
+    })
+    await writeFakeProcfsProcess(procRoot, 701, {
+      stat: fakeProcfsStat(701, 'node', { ppid: 700, pgid: 700, startTicks: 123_460 }),
+      status: fakeProcfsStatus({ realUid: 501, effectiveUid: 501 }),
+      environ: [`${marker}0`, `X${marker}`, 'PATH=/bin'],
+    })
+    await writeFakeProcfsProcess(procRoot, 702, {
+      stat: fakeProcfsStat(702, 'no environ', { ppid: 1, pgid: 702, startTicks: 9 }),
+      status: fakeProcfsStatus({ realUid: 501, effectiveUid: 501 }),
+    })
+    // A process that exits between readdir and stat leaves no readable files.
+    await writeFakeProcfsProcess(procRoot, 703)
+    const unreadable = await writeFakeProcfsProcess(procRoot, 704, {
+      stat: fakeProcfsStat(704, 'other user', { ppid: 1, pgid: 704, startTicks: 10 }),
+      status: fakeProcfsStatus({ realUid: 0, effectiveUid: 0 }),
+      environ: [marker],
+    })
+    const canRevokeRead = process.getuid?.() !== 0
+    if (canRevokeRead) await chmod(path.join(unreadable, 'environ'), 0o000)
+
+    const table = createPosixProcessTable({
+      platform: 'linux',
+      procRoot,
+      runPs() {
+        throw new Error('Linux must not invoke BSD ps flags')
+      },
+    })
+
+    const markers = await table.readMarkerSnapshot(marker)
+    assert.deepEqual([...markers.keys()].sort(), [700, 701, 702, 704])
+    assert.deepEqual(markers.get(700), {
+      pid: 700,
+      ppid: 1,
+      pgid: 700,
+      uid: 501,
+      startedAt: 'boot+123456ticks',
+      owned: true,
+    })
+    assert.equal(markers.get(701).owned, false)
+    assert.equal(markers.get(701).ppid, 700)
+    assert.equal(markers.get(702).owned, false)
+    if (canRevokeRead) assert.equal(markers.get(704).owned, false)
+
+    const topology = await table.readTopologySnapshot()
+    assert.deepEqual([...topology.keys()].sort(), [700, 701, 702, 704])
+    assert.equal([...topology.values()].some(entry => entry.owned), false)
+    assert.equal(topology.get(700).startedAt, markers.get(700).startedAt)
+
+    const identities = await table.readIdentities([700, 703, 799])
+    assert.deepEqual(identities.errors, [])
+    assert.deepEqual([...identities.snapshot.keys()], [700])
+
+    await writeFakeProcfsProcess(procRoot, 705, {
+      stat: '705 truncated',
+      status: fakeProcfsStatus({ realUid: 501, effectiveUid: 501 }),
+    })
+    const partial = await table.readIdentities([700, 705])
+    assert.deepEqual([...partial.snapshot.keys()], [700])
+    assert.equal(partial.errors.length, 1)
+    assert.match(partial.errors[0].message, /Unrecognized procfs status for PID 705/)
+    await assert.rejects(
+      table.readMarkerSnapshot(marker),
+      /Unrecognized procfs status for PID 705/,
+    )
+  } finally {
+    await rm(procRoot, { recursive: true, force: true })
+  }
+})
+
+test('the host process table seeds ownership from an inherited marker', async () => {
+  if (!isPosix) return
+
+  const ownershipValue = `host-table-${process.pid}-${randomBytes(8).toString('hex')}`
+  const marker = `TRAVELBACK_E2E_OWNER=${ownershipValue}`
+  const unmarkedEnvironment = { ...process.env }
+  delete unmarkedEnvironment.TRAVELBACK_E2E_OWNER
+  const spawnWaiter = environment => spawn(
+    process.execPath,
+    ['-e', 'setTimeout(() => {}, 30_000)'],
+    { env: environment, stdio: 'ignore' },
+  )
+  const owned = spawnWaiter({ ...unmarkedEnvironment, TRAVELBACK_E2E_OWNER: ownershipValue })
+  const unrelated = spawnWaiter({
+    ...unmarkedEnvironment,
+    TRAVELBACK_E2E_OWNER: `unrelated-${ownershipValue}`,
+  })
+  try {
+    await Promise.all([owned, unrelated].map(child => new Promise((resolve, reject) => {
+      child.once('spawn', resolve)
+      child.once('error', reject)
+    })))
+
+    const table = createPosixProcessTable()
+    const markers = await table.readMarkerSnapshot(marker)
+    const ownedEntry = markers.get(owned.pid)
+    assert.ok(ownedEntry, `PID ${owned.pid} missing from the marker snapshot`)
+    assert.equal(ownedEntry.owned, true)
+    assert.equal(ownedEntry.ppid, process.pid)
+    assert.equal(ownedEntry.uid, process.getuid())
+    assert.ok(ownedEntry.pgid > 1)
+    assert.equal(markers.get(unrelated.pid)?.owned, false)
+    assert.equal(markers.get(process.pid)?.owned, false)
+
+    const topology = await table.readTopologySnapshot()
+    assert.equal(topology.get(owned.pid)?.owned, false)
+    assert.equal(topology.get(owned.pid)?.startedAt, ownedEntry.startedAt)
+
+    const identities = await table.readIdentities([owned.pid])
+    assert.deepEqual(identities.errors, [])
+    assert.deepEqual(identities.snapshot.get(owned.pid), { ...ownedEntry, owned: false })
+  } finally {
+    await terminateExactProcess(owned)
+    await terminateExactProcess(unrelated)
   }
 })

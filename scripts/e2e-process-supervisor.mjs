@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import { createServer as createTcpServer } from 'node:net'
 import path from 'node:path'
 
@@ -10,6 +10,8 @@ const TRAVELBACK_MARKER = /\bdata-svc=(['"])travelback\1/i
 const MARKER_READ_LIMIT = 64 * 1024
 const PROCESS_TABLE_TIMEOUT_MS = 2_000
 const PROCESS_TABLE_MAX_BUFFER = 64 * 1024 * 1024
+const LINUX_PROC_ROOT = '/proc'
+const LINUX_PROC_READ_CONCURRENCY = 32
 const CLEANUP_POLL_INTERVAL_MS = 50
 export const POSIX_OWNERSHIP_SETTLE_DELAY_MS = 100
 export const POSIX_OWNERSHIP_POLL_INTERVAL_MS = 5_000
@@ -64,7 +66,7 @@ function parsePosixProcessTable(stdout, ownershipMarker = null) {
   return snapshot
 }
 
-function runPosixProcessSnapshot(args, ownershipMarker = null) {
+function runPsCommand(args) {
   return new Promise((resolve, reject) => {
     execFile(
       'ps',
@@ -82,46 +84,214 @@ function runPosixProcessSnapshot(args, ownershipMarker = null) {
           return
         }
 
-        resolve(parsePosixProcessTable(stdout, ownershipMarker))
+        resolve(stdout)
       },
     )
   })
 }
 
-function readPosixMarkerSnapshot(ownershipMarker) {
-  return runPosixProcessSnapshot(
-    ['-AxwwE', '-o', 'pid=,ppid=,pgid=,uid=,lstart=,command='],
-    ownershipMarker,
+// BSD `ps` (macOS) prints each process's environment after its command with
+// `E`. procps-ng on Linux rejects these BSD flags, so Linux reads procfs.
+function createBsdPsProcessTable(runPs) {
+  const readSnapshot = async (args, ownershipMarker = null) => (
+    parsePosixProcessTable(await runPs(args), ownershipMarker)
   )
+
+  return {
+    readMarkerSnapshot: ownershipMarker => readSnapshot(
+      ['-AxwwE', '-o', 'pid=,ppid=,pgid=,uid=,lstart=,command='],
+      ownershipMarker,
+    ),
+    readTopologySnapshot: () => readSnapshot(
+      ['-axo', 'pid=,ppid=,pgid=,uid=,lstart='],
+    ),
+    async readIdentities(pids) {
+      if (pids.length === 0) return { snapshot: new Map(), errors: [] }
+
+      const results = await Promise.allSettled(
+        Array.from({ length: Math.ceil(pids.length / 128) }, (_, index) => {
+          const chunk = pids.slice(index * 128, (index + 1) * 128)
+          return readSnapshot(
+            ['-p', chunk.join(','), '-o', 'pid=,ppid=,pgid=,uid=,lstart='],
+          )
+        }),
+      )
+      const snapshot = new Map()
+      const errors = []
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          errors.push(result.reason)
+          continue
+        }
+        for (const entry of result.value) snapshot.set(...entry)
+      }
+      return { snapshot, errors }
+    },
+  }
+}
+
+function hasErrorCode(error, codes) {
+  return Boolean(error)
+    && typeof error === 'object'
+    && 'code' in error
+    && codes.includes(error.code)
+}
+
+function isVanishedProcfsEntryError(error) {
+  return hasErrorCode(error, ['ENOENT', 'ESRCH'])
+}
+
+function isUnreadableProcfsEnvironmentError(error) {
+  return hasErrorCode(error, ['ENOENT', 'ESRCH', 'EACCES', 'EPERM'])
+}
+
+function parseLinuxProcessStatus(pid, statSource, statusSource) {
+  // Field 2 is the parenthesized command name, which may itself contain
+  // spaces or parentheses, so the fixed fields follow its last `)`.
+  const nameStart = statSource.indexOf(' (')
+  const nameEnd = statSource.lastIndexOf(')')
+  const fields = nameStart > 0 && nameEnd > nameStart
+    ? statSource.slice(nameEnd + 1).trim().split(/\s+/)
+    : []
+  // After the name: state is field 3, then ppid (4), pgrp (5), and the
+  // clock-tick start time since boot (22).
+  const statPid = statSource.slice(0, nameStart)
+  const [, ppid, pgid] = fields
+  const startTicks = fields[19]
+  // `ps -o uid` reports the effective UID, the second value on this line.
+  const effectiveUid = statusSource.match(/^Uid:\s+\d+\s+(\d+)\b/m)?.[1]
+  if (
+    statPid !== String(pid)
+    || ![ppid, pgid, startTicks, effectiveUid].every(value => /^\d+$/.test(value ?? ''))
+  ) {
+    throw new Error(`Unrecognized procfs status for PID ${pid}`)
+  }
+
+  return {
+    pid,
+    ppid: Number(ppid),
+    pgid: Number(pgid),
+    uid: Number(effectiveUid),
+    startedAt: `boot+${startTicks}ticks`,
+    owned: false,
+  }
+}
+
+async function readLinuxProcessEntry(procRoot, pid, ownershipMarker) {
+  const processDirectory = path.join(procRoot, String(pid))
+  let statSource
+  let statusSource
+  try {
+    [statSource, statusSource] = await Promise.all([
+      readFile(path.join(processDirectory, 'stat'), 'utf8'),
+      readFile(path.join(processDirectory, 'status'), 'utf8'),
+    ])
+  } catch (error) {
+    if (isVanishedProcfsEntryError(error)) return null
+    throw error
+  }
+
+  const entry = parseLinuxProcessStatus(pid, statSource, statusSource)
+  if (!ownershipMarker) return entry
+
+  try {
+    // procfs exposes the exec-time environment as NUL-separated entries, the
+    // same source BSD `ps -E` prints. Only an exact entry is an ownership seed.
+    const environment = await readFile(path.join(processDirectory, 'environ'))
+    entry.owned = environment.toString('latin1').split('\0').includes(ownershipMarker)
+  } catch (error) {
+    if (!isUnreadableProcfsEnvironmentError(error)) throw error
+  }
+  return entry
+}
+
+async function mapWithConcurrency(items, limit, mapper) {
+  const results = new Array(items.length)
+  let nextIndex = 0
+  const worker = async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex
+      nextIndex += 1
+      results[index] = await mapper(items[index])
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker),
+  )
+  return results
+}
+
+function createLinuxProcfsProcessTable(procRoot) {
+  const listPids = async () => (await readdir(procRoot))
+    .filter(name => /^\d+$/.test(name))
+    .map(Number)
+  const readSnapshot = async (pids, ownershipMarker = null) => {
+    const snapshot = new Map()
+    const entries = await mapWithConcurrency(
+      pids,
+      LINUX_PROC_READ_CONCURRENCY,
+      pid => readLinuxProcessEntry(procRoot, pid, ownershipMarker),
+    )
+    for (const entry of entries) {
+      if (entry) snapshot.set(entry.pid, entry)
+    }
+    return snapshot
+  }
+
+  return {
+    readMarkerSnapshot: async ownershipMarker => (
+      readSnapshot(await listPids(), ownershipMarker)
+    ),
+    readTopologySnapshot: async () => readSnapshot(await listPids()),
+    async readIdentities(pids) {
+      const snapshot = new Map()
+      const errors = []
+      const entries = await mapWithConcurrency(
+        pids,
+        LINUX_PROC_READ_CONCURRENCY,
+        async pid => {
+          try {
+            return await readLinuxProcessEntry(procRoot, pid, null)
+          } catch (error) {
+            errors.push(error)
+            return null
+          }
+        },
+      )
+      for (const entry of entries) {
+        if (entry) snapshot.set(entry.pid, entry)
+      }
+      return { snapshot, errors }
+    },
+  }
+}
+
+/**
+ * Returns marker, topology, and exact-identity readers for the host process
+ * table. Linux reads procfs directly; other POSIX hosts use BSD `ps`.
+ */
+export function createPosixProcessTable({
+  platform = process.platform,
+  procRoot = LINUX_PROC_ROOT,
+  runPs = runPsCommand,
+} = {}) {
+  return platform === 'linux'
+    ? createLinuxProcfsProcessTable(procRoot)
+    : createBsdPsProcessTable(runPs)
+}
+
+const hostProcessTable = createPosixProcessTable()
+
+function readPosixMarkerSnapshot(ownershipMarker) {
+  return hostProcessTable.readMarkerSnapshot(ownershipMarker)
 }
 
 function readPosixTopologySnapshot() {
-  return runPosixProcessSnapshot(
-    ['-axo', 'pid=,ppid=,pgid=,uid=,lstart='],
-  )
+  return hostProcessTable.readTopologySnapshot()
 }
 
-async function readPosixProcessIdentities(pids) {
-  if (pids.length === 0) return { snapshot: new Map(), errors: [] }
-
-  const results = await Promise.allSettled(
-    Array.from({ length: Math.ceil(pids.length / 128) }, (_, index) => {
-      const chunk = pids.slice(index * 128, (index + 1) * 128)
-      return runPosixProcessSnapshot(
-        ['-p', chunk.join(','), '-o', 'pid=,ppid=,pgid=,uid=,lstart='],
-      )
-    }),
-  )
-  const snapshot = new Map()
-  const errors = []
-  for (const result of results) {
-    if (result.status === 'rejected') {
-      errors.push(result.reason)
-      continue
-    }
-    for (const entry of result.value) snapshot.set(...entry)
-  }
-  return { snapshot, errors }
+function readPosixProcessIdentities(pids) {
+  return hostProcessTable.readIdentities(pids)
 }
 
 function processIdentity(entry) {
@@ -129,9 +299,10 @@ function processIdentity(entry) {
 }
 
 function sameProcessIdentity(left, right) {
-  // POSIX `ps` exposes start time only to the second on macOS. UID, the run
-  // marker, cached topology, and a narrow validation window strengthen the
-  // identity, but cannot provide pidfd-grade atomicity on portable Node alone.
+  // POSIX `ps` exposes start time only to the second on macOS; Linux procfs
+  // reports clock ticks since boot. UID, the run marker, cached topology, and
+  // a narrow validation window strengthen the identity, but cannot provide
+  // pidfd-grade atomicity on portable Node alone.
   return left.pid === right.pid
     && left.uid === right.uid
     && left.startedAt === right.startedAt
