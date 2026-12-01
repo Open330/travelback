@@ -14,7 +14,7 @@ import ErrorBoundary from '@/components/ErrorBoundary'
 import TrackWorkspace from '@/components/TrackWorkspace'
 import ModalDialog from '@/components/ModalDialog'
 import { MAP_STYLES } from '@/types'
-import { computeCameraForProgress, computeCameraForScene } from '@/lib/camera'
+import { areScenesEqual, computeCameraForProgress, computeCameraForScene } from '@/lib/camera'
 import { computeCumulativeDistances, getUnitPreference, setUnitPreference, type UnitSystem } from '@/lib/interpolate'
 import { parseTrackFile } from '@/lib/parser'
 import { LocaleProvider, resolveTrackDisplayName, useLocale } from '@/lib/i18n'
@@ -139,6 +139,7 @@ function HomeInner() {
   const [loadedTrackStatus, setLoadedTrackStatus] = useState<TrackNameDescriptor | null>(null)
   const [pendingWorkspaceFocus, setPendingWorkspaceFocus] = useState(false)
   const [pendingTrimRange, setPendingTrimRange] = useState<{ startIdx: number; endIdx: number } | null>(null)
+  const [isSampleLoading, setIsSampleLoading] = useState(false)
   const [mapGeneration, setMapGeneration] = useState(0)
   const workspaceStatusRef = useRef<HTMLDivElement>(null)
   const resumePlaybackAfterJourneyRef = useRef(false)
@@ -148,13 +149,18 @@ function HomeInner() {
   useEffect(() => { tRef.current = t }, [t])
   const { messages: toasts, addToast, dismissToast } = useToast()
 
-  const invalidateSampleLoad = useCallback(() => {
+  const abortSampleLoad = useCallback(() => {
     sampleLoadGenerationRef.current++
     sampleLoadControllerRef.current?.abort()
     sampleLoadControllerRef.current = null
   }, [])
 
-  useEffect(() => invalidateSampleLoad, [invalidateSampleLoad])
+  const invalidateSampleLoad = useCallback(() => {
+    abortSampleLoad()
+    setIsSampleLoading(false)
+  }, [abortSampleLoad])
+
+  useEffect(() => () => abortSampleLoad(), [abortSampleLoad])
 
   const applyDocumentMode = useCallback((mode: 'dark' | 'light') => {
     document.documentElement.setAttribute('data-mode', mode)
@@ -220,6 +226,8 @@ function HomeInner() {
     exportedVideoFilename,
     downloadMethod,
     cancelExport,
+    cancelExportAndWait,
+    invalidateExportSession,
     exportTrack,
     resetExportSession,
   } = useExportController({
@@ -249,7 +257,7 @@ function HomeInner() {
   }, [])
 
   usePlaybackHotkeys({
-    track,
+    track: isCreatingJourney ? null : track,
     isExporting,
     onTogglePlay: togglePlay,
     onStepSeek: stepSeek,
@@ -330,7 +338,8 @@ function HomeInner() {
     resetExportSession()
   }, [resetExportSession])
 
-  const loadTrackIntoSession = useCallback((nextTrack: Track) => {
+  const loadTrackIntoSession = useCallback(async (nextTrack: Track) => {
+    await cancelExportAndWait()
     resetTrackWorkspace()
     mapViewRef.current?.clearTrackArtifacts()
     setFullTrack(nextTrack)
@@ -345,16 +354,22 @@ function HomeInner() {
       ...(nextTrack.fallbackNameSource ? { fallbackNameSource: nextTrack.fallbackNameSource } : {}),
     })
     setPendingWorkspaceFocus(true)
-  }, [resetPlaybackSession, resetTrackWorkspace])
+  }, [cancelExportAndWait, resetPlaybackSession, resetTrackWorkspace])
 
   const startFreshJourneySession = useCallback(() => {
     invalidateSampleLoad()
     resumePlaybackAfterJourneyRef.current = isPlaying
     pausePlayback()
+    if (track && !followCamera) {
+      const camera = mapViewRef.current?.getCameraState?.()
+      if (camera) {
+        mapViewRef.current?.queueCameraRestoreAfterTrackHydration?.(camera)
+      }
+    }
     setShowExport(false)
     setShowSceneEditor(false)
     setIsCreatingJourney(true)
-  }, [invalidateSampleLoad, isPlaying, pausePlayback])
+  }, [followCamera, invalidateSampleLoad, isPlaying, pausePlayback, track])
 
   const handleRangeChange = useCallback((startIdx: number, endIdx: number) => {
     if (!fullTrack) return
@@ -398,15 +413,15 @@ function HomeInner() {
     setTrimSelectionRevision((revision) => revision + 1)
   }, [])
 
-  const handleTrackLoaded = useCallback((nextTrack: Track) => {
+  const handleTrackLoaded = useCallback(async (nextTrack: Track) => {
     invalidateSampleLoad()
-    loadTrackIntoSession(nextTrack)
+    await loadTrackIntoSession(nextTrack)
   }, [invalidateSampleLoad, loadTrackIntoSession])
 
-  const handleJourneyComplete = useCallback((nextTrack: Track) => {
+  const handleJourneyComplete = useCallback(async (nextTrack: Track) => {
     resumePlaybackAfterJourneyRef.current = false
     invalidateSampleLoad()
-    loadTrackIntoSession(nextTrack)
+    await loadTrackIntoSession(nextTrack)
   }, [invalidateSampleLoad, loadTrackIntoSession])
 
   const handleLoadSample = useCallback(async () => {
@@ -414,6 +429,7 @@ function HomeInner() {
     const requestGeneration = sampleLoadGenerationRef.current
     const controller = new AbortController()
     sampleLoadControllerRef.current = controller
+    setIsSampleLoading(true)
     const sampleUrl = `${basePath}/sample-trip.gpx`
     let responseStatus: number | null = null
 
@@ -428,7 +444,7 @@ function HomeInner() {
       const sampleFile = new File([text], 'sample-trip.gpx', { type: 'application/gpx+xml' })
       const parsedTrack = await parseTrackFile(sampleFile, { signal: controller.signal })
       if (requestGeneration !== sampleLoadGenerationRef.current || controller.signal.aborted) return
-      loadTrackIntoSession(parsedTrack)
+      await loadTrackIntoSession(parsedTrack)
     } catch (error) {
       if (requestGeneration !== sampleLoadGenerationRef.current || controller.signal.aborted) return
       console.error('Sample load failed:', {
@@ -440,6 +456,7 @@ function HomeInner() {
     } finally {
       if (requestGeneration === sampleLoadGenerationRef.current && sampleLoadControllerRef.current === controller) {
         sampleLoadControllerRef.current = null
+        setIsSampleLoading(false)
       }
     }
   }, [addToast, invalidateSampleLoad, loadTrackIntoSession])
@@ -487,13 +504,16 @@ function HomeInner() {
   }, [resetExportSession])
 
   const handleScenesChange = useCallback((value: SetStateAction<Scene[]>) => {
+    const nextScenes = typeof value === 'function' ? value(scenes) : value
+    if (areScenesEqual(scenes, nextScenes)) return
     resetExportSession()
-    setScenes(value)
-  }, [resetExportSession])
+    setScenes(nextScenes)
+  }, [resetExportSession, scenes])
 
   const applyCommittedSceneCamera = useCallback((
     committedScenes: Scene[],
     committedTransitionDuration = transitionDuration,
+    committedDuration = duration,
   ) => {
     if (!track) return
     const cameraState = computeCameraForProgress(
@@ -501,11 +521,24 @@ function HomeInner() {
       cumulativeDistances,
       committedScenes,
       progress,
-      progress * duration,
+      progress * committedDuration,
       committedTransitionDuration,
     )
     mapViewRef.current?.applyCameraState(cameraState)
   }, [track, cumulativeDistances, progress, duration, transitionDuration])
+
+  const handleDurationChange = useCallback((proposedDuration: number) => {
+    setDuration(proposedDuration)
+    if (!track || !followCamera) return
+    applyCommittedSceneCamera(scenes, transitionDuration, proposedDuration)
+  }, [
+    applyCommittedSceneCamera,
+    followCamera,
+    scenes,
+    setDuration,
+    track,
+    transitionDuration,
+  ])
 
   // Clear stale pendingTrimRange when scenes are emptied — avoids applying a
   // stale trim confirmation range after the user deletes all scenes.
@@ -579,20 +612,29 @@ function HomeInner() {
     setUnits(nextUnits)
   }, [])
 
-  const handleErrorReset = useCallback(() => {
+  const handleErrorReset = useCallback(async () => {
+    await cancelExportAndWait()
     invalidateSampleLoad()
     setFullTrack(null)
     setTrack(null)
     setScenes([])
     setShowExport(false)
     setShowSceneEditor(false)
+    setShowGoogleGuide(false)
+    setShowKeyboardHelp(false)
     setIsCreatingJourney(false)
+    setPendingTrimRange(null)
     resetPlaybackSession()
     resetExportSession()
-  }, [invalidateSampleLoad, resetPlaybackSession, resetExportSession])
+  }, [
+    cancelExportAndWait,
+    invalidateSampleLoad,
+    resetPlaybackSession,
+    resetExportSession,
+  ])
 
   return (
-    <ErrorBoundary onReset={handleErrorReset}>
+    <ErrorBoundary onError={invalidateExportSession} onReset={handleErrorReset}>
       <main id="app" className="relative w-screen h-screen overflow-hidden" data-travelback-app-root="true" data-travelback-exporting={isExporting ? 'true' : undefined} data-has-track={track ? 'true' : undefined}>
         <MapView
           ref={mapViewRef}
@@ -618,6 +660,7 @@ function HomeInner() {
             onImportStart={invalidateSampleLoad}
             onShowGoogleGuide={handleOpenGoogleGuide}
             onLoadSample={handleLoadSample}
+            isSampleLoading={isSampleLoading}
             onCreateJourney={handleStartJourney}
           />
         )}
@@ -693,7 +736,7 @@ function HomeInner() {
               onTogglePlay={togglePlay}
               onSeek={seekTo}
               onSpeedChange={setSpeed}
-              onDurationChange={setDuration}
+              onDurationChange={handleDurationChange}
               onFollowCameraToggle={toggleFollowCamera}
             />
           </>

@@ -79,6 +79,16 @@ export default function TrackToolbar({
   useEffect(() => {
     if (!menuOpen) return
 
+    const handleViewportChange = () => {
+      const menuWrapper = menuRef.current
+      if (!menuWrapper || window.getComputedStyle(menuWrapper).display !== 'none') return
+
+      setMenuOpen(false)
+      requestAnimationFrame(() => {
+        sceneEditorTriggerRef.current?.focus({ preventScroll: true })
+      })
+    }
+
     const handlePointerDown = (event: MouseEvent | TouchEvent) => {
       if (menuRef.current?.contains(event.target as Node)) return
       closeMenu(false)
@@ -114,10 +124,12 @@ export default function TrackToolbar({
     document.addEventListener('mousedown', handlePointerDown, { passive: true })
     document.addEventListener('touchstart', handlePointerDown, { passive: true })
     document.addEventListener('keydown', handleKeyDown)
+    window.addEventListener('resize', handleViewportChange)
     return () => {
       document.removeEventListener('mousedown', handlePointerDown)
       document.removeEventListener('touchstart', handlePointerDown)
       document.removeEventListener('keydown', handleKeyDown)
+      window.removeEventListener('resize', handleViewportChange)
     }
   }, [closeMenu, menuOpen])
 
@@ -144,7 +156,7 @@ export default function TrackToolbar({
         type="button"
         onClick={onStartNewTrack}
         title={t('app.newJourneyAria')}
-        className="gi hidden shrink-0 min-h-11 items-center gap-1.5 px-3 py-2 text-sm font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[rgb(var(--gl))] sm:inline-flex"
+        className="track-toolbar-wide-action gi hidden shrink-0 min-h-11 items-center gap-1.5 px-3 py-2 text-sm font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[rgb(var(--gl))] sm:inline-flex"
         style={{ color: 'var(--t1)', boxShadow: '0 0 0 1px rgba(var(--gl),.35), 0 4px 12px rgba(0,0,0,.1)' }}
       >
         <Plus size={14} strokeWidth={2.5} />
@@ -155,7 +167,9 @@ export default function TrackToolbar({
         ref={sceneEditorTriggerRef}
         type="button"
         onClick={onToggleSceneEditor}
-        title={t('app.openSceneEditor')}
+        aria-controls="scene-editor-panel"
+        aria-expanded={showSceneEditor}
+        title={showSceneEditor ? t('app.closePanel') : t('app.openSceneEditor')}
         className="gi shrink-0 min-h-11 px-2.5 py-2 text-sm font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[rgb(var(--gl))] sm:px-3"
         style={showSceneEditor
           ? { background: 'rgba(var(--gl),.85)', color: 'var(--gl-fg)', border: '1px solid rgba(var(--gl),.5)' }
@@ -170,7 +184,7 @@ export default function TrackToolbar({
         data-testid="map-style-button"
         onClick={onCycleStyle}
         title={t('app.cycleMapStyle')}
-        className="gi hidden shrink-0 min-h-11 px-3 py-2 text-sm font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[rgb(var(--gl))] sm:inline-flex"
+        className="track-toolbar-wide-action gi hidden shrink-0 min-h-11 px-3 py-2 text-sm font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[rgb(var(--gl))] sm:inline-flex"
         style={{ color: 'var(--t1)' }}
       >
         {t('app.mapStylePrefix')} {t(`mapStyle.${mapStyleKey}` as 'mapStyle.voyager')}
@@ -182,7 +196,7 @@ export default function TrackToolbar({
         onClick={onOpenHelp}
         aria-label={t('shortcuts.title')}
         title={t('shortcuts.title')}
-        className="gi hidden shrink-0 min-h-11 items-center px-3 py-2 text-sm font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[rgb(var(--gl))] sm:inline-flex"
+        className="track-toolbar-wide-action gi hidden shrink-0 min-h-11 items-center px-3 py-2 text-sm font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[rgb(var(--gl))] sm:inline-flex"
         style={{ color: 'var(--t1)' }}
       >
         {t('app.help')}
@@ -197,7 +211,7 @@ export default function TrackToolbar({
         {t('app.export')}
       </button>
 
-      <div className="relative sm:hidden" ref={menuRef}>
+      <div className="track-toolbar-overflow relative sm:hidden" ref={menuRef}>
           <button
             ref={menuTriggerRef}
             type="button"
@@ -220,8 +234,11 @@ export default function TrackToolbar({
               aria-labelledby="track-toolbar-mobile-menu-title"
             data-testid="track-toolbar-mobile-menu"
             data-disable-playback-hotkeys="true"
-            className="gs absolute right-0 top-full mt-2 w-72 max-w-[calc(100vw-2rem)] space-y-3 p-3"
-            style={{ borderRadius: 'var(--r-glass)' }}
+            className="gs absolute right-0 top-full mt-2 w-72 max-w-[calc(100vw-2rem)] space-y-3 overflow-y-auto overscroll-contain p-3"
+            style={{
+              borderRadius: 'var(--r-glass)',
+              maxHeight: 'calc(100dvh - 4.75rem - env(safe-area-inset-bottom, 0px))',
+            }}
             // Keep menuRef on the wrapper for outside-click detection; focus uses
             // this panel ref so the first popup action receives focus on open.
           >

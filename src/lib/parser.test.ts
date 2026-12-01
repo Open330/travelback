@@ -358,6 +358,35 @@ describe('parseGoogleLocationHistory — Format 4: semanticSegments', () => {
     const firstTimelinePoint = track.points.find(p => Math.abs(p.lat - 37.4) < 0.01)
     expect(firstTimelinePoint).toBeDefined()
   })
+
+  it('appends semantic path and visit segments with exact boundaries', () => {
+    const track = parseGoogleLocationHistory(JSON.stringify({
+      semanticSegments: [
+        {
+          timelinePath: [
+            { point: 'geo:10,10' },
+            { point: 'geo:11,11' },
+          ],
+          visit: {
+            topCandidate: {
+              placeLocation: { latLng: '12°, 12°' },
+            },
+          },
+        },
+        {
+          timelinePath: [{ point: 'geo:20,20' }],
+        },
+      ],
+    }))
+
+    expect(track.points.map(({ lat, lng }) => [lat, lng])).toEqual([
+      [10, 10],
+      [11, 11],
+      [12, 12],
+      [20, 20],
+    ])
+    expect(track.segmentStartIndices).toEqual([2, 3])
+  })
 })
 
 describe('parseGoogleLocationHistory — runtime shape validation', () => {
@@ -922,6 +951,178 @@ describe('parseGPX — multi-segment', () => {
   })
 })
 
+describe('parseGPX — semantic segment ownership and allocation budget', () => {
+  it('rejects nested track segments before reading any point attributes', () => {
+    const getAttribute = vi.spyOn(Element.prototype, 'getAttribute')
+    const nestedSegments = `<gpx version="1.1">
+  <trk>
+    <trkseg>
+      <trkpt lat="37.4" lon="-122.1" />
+      <trkseg>
+        <trkpt lat="37.41" lon="-122.09" />
+      </trkseg>
+    </trkseg>
+  </trk>
+</gpx>`
+
+    expect(() => parseGPX(nestedSegments)).toThrowError(
+      expect.objectContaining({ code: 'XML_PARSE_ERROR' }),
+    )
+    expect(getAttribute).not.toHaveBeenCalled()
+  })
+
+  it('retains only schema-owned direct trkpt children', () => {
+    const wrappedPoint = `<gpx version="1.1">
+  <trk>
+    <trkseg>
+      <extensions>
+        <trkpt lat="10" lon="20" />
+      </extensions>
+      <trkpt lat="37.4" lon="-122.1">
+        <extensions><ele>999</ele><time>1999-01-01T00:00:00Z</time></extensions>
+        <ele>42</ele>
+        <time>2024-01-15T10:00:00Z</time>
+      </trkpt>
+    </trkseg>
+  </trk>
+</gpx>`
+
+    const track = parseGPX(wrappedPoint)
+
+    expect(track.points).toHaveLength(1)
+    expect(track.points[0]).toMatchObject({ lat: 37.4, lng: -122.1, ele: 42 })
+    expect(track.points[0].time?.toISOString()).toBe('2024-01-15T10:00:00.000Z')
+  })
+
+  it('ignores extension-namespace segments and points inside a real GPX segment', () => {
+    const namespacedExtensions = `<gpx
+  version="1.1"
+  xmlns="http://www.topografix.com/GPX/1/1"
+  xmlns:ext="https://example.test/travelback-extension">
+  <trk>
+    <trkseg>
+      <trkpt lat="37.4" lon="-122.1">
+        <ele>42</ele>
+        <ext:ele>999</ext:ele>
+      </trkpt>
+      <extensions>
+        <ext:trkseg>
+          <ext:trkpt lat="10" lon="20" />
+        </ext:trkseg>
+      </extensions>
+    </trkseg>
+  </trk>
+</gpx>`
+
+    const track = parseGPX(namespacedExtensions)
+
+    expect(track.points).toEqual([
+      expect.objectContaining({ lat: 37.4, lng: -122.1, ele: 42 }),
+    ])
+  })
+
+  it('does not treat extension-only segment names as semantic GPX route data', () => {
+    const extensionOnly = `<gpx
+  version="1.1"
+  xmlns="http://www.topografix.com/GPX/1/1"
+  xmlns:ext="https://example.test/travelback-extension">
+  <extensions>
+    <ext:trkseg>
+      <ext:trkpt lat="10" lon="20" />
+      <ext:trkpt lat="11" lon="21" />
+    </ext:trkseg>
+  </extensions>
+</gpx>`
+
+    expect(parseGPX(extensionOnly).points).toEqual([])
+  })
+
+  it('keeps route fallback conversion when no semantic track segment exists', () => {
+    const routeOnly = `<gpx version="1.1">
+  <rte>
+    <rtept lat="37.4" lon="-122.1" />
+    <rtept lat="37.41" lon="-122.09" />
+  </rte>
+</gpx>`
+
+    const track = parseGPX(routeOnly)
+
+    expect(track.points).toHaveLength(2)
+    expect(track.points.map(({ lat, lng }) => ({ lat, lng }))).toEqual([
+      { lat: 37.4, lng: -122.1 },
+      { lat: 37.41, lng: -122.09 },
+    ])
+  })
+
+  it.each([
+    {
+      caseName: 'empty segment',
+      segment: '<trkseg />',
+    },
+    {
+      caseName: 'segment with only invalid points',
+      segment: '<trkseg><trkpt lat="91" lon="0" /><trkpt lat="x" lon="y" /></trkseg>',
+    },
+  ])('falls back to route points after $caseName', ({ segment }) => {
+    const routeAfterUnusableTrack = `<gpx version="1.1">
+  <trk>${segment}</trk>
+  <rte>
+    <rtept lat="37.4" lon="-122.1" />
+    <rtept lat="37.41" lon="-122.09" />
+  </rte>
+</gpx>`
+
+    const track = parseGPX(routeAfterUnusableTrack)
+
+    expect(track.points.map(({ lat, lng }) => ({ lat, lng }))).toEqual([
+      { lat: 37.4, lng: -122.1 },
+      { lat: 37.41, lng: -122.09 },
+    ])
+  })
+
+  it('keeps a usable semantic track authoritative over a sibling route', () => {
+    const mixedTrackAndRoute = `<gpx version="1.1">
+  <trk>
+    <trkseg>
+      <trkpt lat="47.6" lon="-122.3" />
+      <trkpt lat="47.61" lon="-122.29" />
+    </trkseg>
+  </trk>
+  <rte>
+    <rtept lat="37.4" lon="-122.1" />
+    <rtept lat="37.41" lon="-122.09" />
+  </rte>
+</gpx>`
+
+    expect(parseGPX(mixedTrackAndRoute).points.map(({ lat, lng }) => ({ lat, lng }))).toEqual([
+      { lat: 47.6, lng: -122.3 },
+      { lat: 47.61, lng: -122.29 },
+    ])
+  })
+
+  it('stops querying direct points when the running budget is exhausted', () => {
+    const getAttribute = vi.spyOn(Element.prototype, 'getAttribute')
+    const overBudget = `<gpx version="1.1">
+  <trk>
+    <trkseg>
+      <trkpt lat="37.40" lon="-122.10"><ele>1</ele></trkpt>
+      <trkpt lat="37.41" lon="-122.09"><ele>2</ele></trkpt>
+      <trkpt lat="37.42" lon="-122.08"><ele>3</ele></trkpt>
+      <trkpt lat="37.43" lon="-122.07"><ele>4</ele></trkpt>
+    </trkseg>
+  </trk>
+</gpx>`
+
+    expect(() => parseGPX(overBudget, 2)).toThrowError(
+      expect.objectContaining({ code: 'TOO_MANY_POINTS' }),
+    )
+    // The third coordinate is validated, then the budget rejects it before
+    // optional-child traversal or TrackPoint allocation. The fourth point is
+    // never queried.
+    expect(getAttribute).toHaveBeenCalledTimes(6)
+  })
+})
+
 describe('parseGPX — invalid coordinates', () => {
   it('filters out points with invalid lat/lng', () => {
     const track = parseGPX(gpxInvalidCoords)
@@ -1008,6 +1209,18 @@ describe('parseKML — LineString', () => {
     expect(track.name).toBe('Test KML Track')
     expect(track.fallbackNameSource).toBeUndefined()
   })
+
+  it('parses a large LineString without argument spreading', () => {
+    const pointCount = 125_000
+    const coordinates = Array.from({ length: pointCount }, () => '20,10').join(' ')
+    const track = parseKML(`<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document><Placemark><LineString><coordinates>${coordinates}</coordinates></LineString></Placemark></Document>
+</kml>`)
+
+    expect(track.points).toHaveLength(pointCount)
+    expect(track.points[0]).toMatchObject({ lat: 10, lng: 20 })
+    expect(track.points.at(-1)).toMatchObject({ lat: 10, lng: 20 })
+  })
 })
 
 describe('parseKML — MultiGeometry', () => {
@@ -1049,6 +1262,23 @@ const xmlNameFormats = [
     fallbackKey: 'gpx',
     parse: parseGPX,
     document: (name: string) => `<gpx><trk><name>${name}</name><trkseg><trkpt lat="37.4" lon="-122.1" /></trkseg></trk></gpx>`,
+    documentWithLeadingForeignName: (sourceName?: string) => `<gpx
+  xmlns="http://www.topografix.com/GPX/1/1"
+  xmlns:ext="https://example.test/travelback-extension">
+  <ext:trk><ext:name>Extension override</ext:name></ext:trk>
+  <trk>
+    <ext:name>Direct extension override</ext:name>
+    ${sourceName == null ? '' : `<name>${sourceName}</name>`}
+    <trkseg><trkpt lat="37.4" lon="-122.1" /></trkseg>
+  </trk>
+</gpx>`,
+    documentWithLeadingForeignFallbackName: (sourceName: string) => `<gpx
+  xmlns="http://www.topografix.com/GPX/1/1"
+  xmlns:ext="https://example.test/travelback-extension">
+  <ext:metadata><ext:name>Extension metadata override</ext:name></ext:metadata>
+  <metadata><name>${sourceName}</name></metadata>
+  <trk><trkseg><trkpt lat="37.4" lon="-122.1" /></trkseg></trk>
+</gpx>`,
   },
   {
     format: 'KML',
@@ -1056,6 +1286,27 @@ const xmlNameFormats = [
     fallbackKey: 'kml',
     parse: parseKML,
     document: (name: string) => `<kml><Document><name>${name}</name><Placemark><LineString><coordinates>-122.1,37.4,0</coordinates></LineString></Placemark></Document></kml>`,
+    documentWithLeadingForeignName: (sourceName?: string) => `<kml
+  xmlns="http://www.opengis.net/kml/2.2"
+  xmlns:ext="https://example.test/travelback-extension">
+  <ext:Document><ext:name>Extension override</ext:name></ext:Document>
+  <Document>
+    <ext:name>Direct extension override</ext:name>
+    ${sourceName == null ? '' : `<name>${sourceName}</name>`}
+    <Placemark><LineString><coordinates>-122.1,37.4,0</coordinates></LineString></Placemark>
+  </Document>
+</kml>`,
+    documentWithLeadingForeignFallbackName: (sourceName: string) => `<kml
+  xmlns="http://www.opengis.net/kml/2.2"
+  xmlns:ext="https://example.test/travelback-extension">
+  <ext:Placemark><ext:name>Extension placemark override</ext:name></ext:Placemark>
+  <Document>
+    <Placemark>
+      <name>${sourceName}</name>
+      <LineString><coordinates>-122.1,37.4,0</coordinates></LineString>
+    </Placemark>
+  </Document>
+</kml>`,
   },
 ] as const
 
@@ -1073,6 +1324,27 @@ for (const format of xmlNameFormats) {
       const track = format.parse(format.document(format.fallbackName))
 
       expect(track.name).toBe(format.fallbackName)
+      expect(track.fallbackNameSource).toBeUndefined()
+    })
+
+    it('ignores a leading foreign-namespace name before the schema-owned name', () => {
+      const track = format.parse(format.documentWithLeadingForeignName('Schema-owned name'))
+
+      expect(track.name).toBe('Schema-owned name')
+      expect(track.fallbackNameSource).toBeUndefined()
+    })
+
+    it('uses the fallback when only a foreign-namespace name exists', () => {
+      const track = format.parse(format.documentWithLeadingForeignName())
+
+      expect(track.name).toBe(format.fallbackName)
+      expect(track.fallbackNameSource).toBe(format.fallbackKey)
+    })
+
+    it('ignores a foreign fallback-parent name before the schema-owned fallback-parent name', () => {
+      const track = format.parse(format.documentWithLeadingForeignFallbackName('Schema-owned fallback name'))
+
+      expect(track.name).toBe('Schema-owned fallback name')
       expect(track.fallbackNameSource).toBeUndefined()
     })
   })
@@ -1429,6 +1701,121 @@ describe('XML security — additional edge cases', () => {
   })
 })
 
+const xmlLexicalPreflightFormats = [
+  {
+    format: 'GPX',
+    parse: parseGPX,
+    document: (prefix: string, suffix = '') => `<gpx version="1.1">
+  <trk>
+    <trkseg>
+      <trkpt lat="37.4" lon="-122.1" />
+    </trkseg>
+  </trk>
+  ${prefix}
+  ${suffix}
+</gpx>`,
+  },
+  {
+    format: 'KML',
+    parse: parseKML,
+    document: (prefix: string, suffix = '') => `<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <Placemark>
+      <LineString><coordinates>-122.1,37.4,0 -122.09,37.41,0</coordinates></LineString>
+    </Placemark>
+    ${prefix}
+    ${suffix}
+  </Document>
+</kml>`,
+  },
+] as const
+
+describe.each(xmlLexicalPreflightFormats)('$format XML lexical preflight', ({ parse, document }) => {
+  it.each([
+    ['comment', '<!-- inert <!DOCTYPE and <!ENTITY documentation -->'],
+    ['CDATA', '<![CDATA[inert <!DOCTYPE and <!ENTITY documentation]]>'],
+    ['processing instruction', '<?travelback note="inert <!DOCTYPE and <!ENTITY documentation"?>'],
+  ])('preserves declaration-like text inside a %s', (_context, inertText) => {
+    expect(parse(document(inertText)).points.length).toBeGreaterThan(0)
+  })
+
+  it('rejects active declaration openers case-insensitively before DOMParser', () => {
+    const parseFromString = vi.spyOn(DOMParser.prototype, 'parseFromString')
+    const activeDeclarations = [
+      '<!DOCTYPE route SYSTEM "https://example.invalid/route.dtd">',
+      '<!dOcTyPe route SYSTEM "https://example.invalid/route.dtd">',
+      '<!ENTITY route "value">',
+      '<!eNtItY route "value">',
+    ]
+
+    for (const declaration of activeDeclarations) {
+      expect(() => parse(document(declaration))).toThrowError(
+        expect.objectContaining({ code: 'XML_PARSE_ERROR' }),
+      )
+    }
+    expect(parseFromString).not.toHaveBeenCalled()
+  })
+
+  it('rejects real nesting beyond the limit despite fake close tags in a comment', () => {
+    const wrapperCount = 129
+    const openingTags = '<extension><!-- </extension> -->'.repeat(wrapperCount)
+    const closingTags = '</extension>'.repeat(wrapperCount)
+    const deeplyNestedXml = document(openingTags, closingTags)
+
+    expect(() => parse(deeplyNestedXml)).toThrowError(/XML nesting is too deep/)
+  })
+
+  it('ignores fake tags in comments and CDATA at a shallow real depth', () => {
+    const fakeOpeningTags = '<extension>'.repeat(129)
+    const shallowXml = document(`<!-- ${fakeOpeningTags} --><![CDATA[${fakeOpeningTags}]]>`)
+
+    expect(parse(shallowXml).points.length).toBeGreaterThan(0)
+  })
+
+  it('honors greater-than signs inside quoted attribute values', () => {
+    const quotedSelfClosingTags = '<extension label="start > finish" />'.repeat(129)
+    const quotedAttributeXml = document(quotedSelfClosingTags)
+
+    expect(parse(quotedAttributeXml).points.length).toBeGreaterThan(0)
+  })
+
+  it('does not count self-closing elements as nested', () => {
+    const selfClosingTags = '<extension />'.repeat(129)
+    const shallowXml = document(selfClosingTags)
+
+    expect(parse(shallowXml).points.length).toBeGreaterThan(0)
+  })
+})
+
+describe.each([
+  {
+    format: 'GPX',
+    parse: parseGPX,
+    document: (name: string) => `<gpx version="1.1">
+  <trk>
+    <name><![CDATA[${name}]]></name>
+    <trkseg><trkpt lat="37.4" lon="-122.1" /></trkseg>
+  </trk>
+</gpx>`,
+  },
+  {
+    format: 'KML',
+    parse: parseKML,
+    document: (name: string) => `<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name><![CDATA[${name}]]></name>
+    <Placemark><LineString><coordinates>-122.1,37.4,0</coordinates></LineString></Placemark>
+  </Document>
+</kml>`,
+  },
+])('$format inert XML declaration text', ({ parse, document }) => {
+  it('retains observable CDATA text unchanged', () => {
+    const inertName = 'Field note: <!DOCTYPE route> and <!ENTITY camp>'
+
+    expect(parse(document(inertName)).name).toBe(inertName)
+  })
+})
+
 describe('checkJsonDepth — additional edge cases', () => {
   it('handles empty string', () => {
     expect(() => checkJsonDepth('')).not.toThrow()
@@ -1493,6 +1880,17 @@ describe('checkJsonDepth — additional edge cases', () => {
 })
 
 describe('parse-wide point allocation budget', () => {
+  it('rejects over-budget flat Records before bounded flatten append', () => {
+    const records = Array.from({ length: 4 }, (_, index) => ({
+      latitudeE7: 100_000_000 + index,
+      longitudeE7: 200_000_000 + index,
+    }))
+
+    expect(() => parseGoogleLocationHistory(JSON.stringify(records), 3)).toThrowError(
+      expect.objectContaining({ code: 'TOO_MANY_POINTS' }),
+    )
+  })
+
   it('rejects aggregate segment allocations before flattening', () => {
     const json = JSON.stringify({
       timelineObjects: [

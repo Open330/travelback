@@ -1,11 +1,19 @@
 // @vitest-environment jsdom
 
-import { StrictMode, createElement, useEffect } from 'react'
+import {
+  StrictMode,
+  createElement,
+  useEffect,
+  useState,
+  type ComponentType,
+  type ErrorInfo,
+  type ReactNode,
+} from 'react'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MapViewHandle } from '@/components/MapView'
-import type { ExportRequest, Track } from '@/types'
+import type { ExportConfig, ExportRequest, Scene, Track } from '@/types'
 import type { TranslationKey } from '@/lib/i18n'
 
 const exportVideo = vi.hoisted(() => vi.fn())
@@ -19,12 +27,25 @@ vi.mock('@/lib/videoEncoder', async (importOriginal) => ({
 
 vi.mock('@/lib/test-stub', () => ({
   isLocalExportTestStubEnabled: () => false,
+  shouldRenderLocalExportTestFrame: () => false,
 }))
 
+vi.mock('@/lib/i18n', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/i18n')>(),
+  useLocale: () => ({ locale: 'en', t: (key: string) => key }),
+}))
+
+import ErrorBoundary from '@/components/ErrorBoundary'
 import { useExportController } from './useExportController'
 import { ExportError } from './videoEncoder'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+const TestErrorBoundary = ErrorBoundary as ComponentType<{
+  children?: ReactNode
+  onError?: (error: Error, info: ErrorInfo) => void
+  onReset?: () => void | Promise<void>
+}>
 
 const track: Track = {
   name: 'Strict Mode lifecycle',
@@ -63,6 +84,7 @@ async function renderController(
   strictMode = false,
   controllerTrack: Track = track,
   translate: (key: TranslationKey) => string = (key) => key,
+  controllerScenes: Scene[] = [],
 ) {
   const addToast = vi.fn()
   const pausePlayback = vi.fn()
@@ -72,7 +94,7 @@ async function renderController(
   function Harness() {
     const controller = useExportController({
       track: controllerTrack,
-      scenes: [],
+      scenes: controllerScenes,
       transitionDuration: 0.03,
       mapViewRef: { current: mapHandle },
       t: translate,
@@ -128,6 +150,60 @@ describe('useExportController lifecycle', () => {
     expect(consoleError).toHaveBeenCalledWith('Export failed:', 'encoder failed')
   })
 
+  it('passes an empty scene list to the encoder unchanged', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    exportVideo.mockRejectedValue(new Error('stop after config capture'))
+    const { controllerRef } = await renderController(createMapHandle())
+
+    await act(async () => {
+      await controllerRef.current?.exportTrack(request)
+    })
+
+    const encoderConfig = exportVideo.mock.calls[0]?.[2] as ExportConfig
+    expect(encoderConfig.scenes).toEqual([])
+  })
+
+  it('preserves authored scene identity and ordering for export', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    exportVideo.mockRejectedValue(new Error('stop after config capture'))
+    const authoredScenes: Scene[] = [
+      {
+        id: 'second-authored',
+        name: 'Second authored',
+        cameraMode: 'orbit',
+        startPercent: 0.5,
+        endPercent: 1,
+        params: { zoom: 12, pitch: 55, bearingOffset: 20, rotationSpeed: 10 },
+      },
+      {
+        id: 'first-authored',
+        name: 'First authored',
+        cameraMode: 'flyover',
+        startPercent: 0,
+        endPercent: 0.5,
+        params: { zoom: 13, pitch: 45, bearingOffset: 0, rotationSpeed: 0 },
+      },
+    ]
+    const { controllerRef } = await renderController(
+      createMapHandle(),
+      false,
+      track,
+      undefined,
+      authoredScenes,
+    )
+
+    await act(async () => {
+      await controllerRef.current?.exportTrack(request)
+    })
+
+    const encoderConfig = exportVideo.mock.calls[0]?.[2] as ExportConfig
+    expect(encoderConfig.scenes).toBe(authoredScenes)
+    expect(encoderConfig.scenes.map((scene) => scene.id)).toEqual([
+      'second-authored',
+      'first-authored',
+    ])
+  })
+
   it('gives same-tick export calls one cancellable owner and permits restart', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
     let ownerSignal: AbortSignal | undefined
@@ -170,7 +246,307 @@ describe('useExportController lifecycle', () => {
     expect(consoleError).toHaveBeenCalledWith('Export failed:', 'restart failed')
   })
 
-  it('retains ownership through cleanup and releases it afterward', async () => {
+  it('silently aborts replacement exports and waits for their cleanup to settle', async () => {
+    let rejectAbortedExport!: () => void
+    let ownerSignal: AbortSignal | undefined
+    exportVideo.mockImplementation((...args: unknown[]) => {
+      ownerSignal = args[6] as AbortSignal
+      return new Promise((_resolve, reject) => {
+        ownerSignal?.addEventListener('abort', () => {
+          rejectAbortedExport = () => reject(new DOMException('Export cancelled', 'AbortError'))
+        }, { once: true })
+      })
+    })
+    const cleanupOrder: string[] = []
+    const mapHandle = createMapHandle()
+    mapHandle.resetSize = vi.fn(() => {
+      cleanupOrder.push('reset')
+    })
+    const { addToast, controllerRef } = await renderController(mapHandle)
+
+    let ownerExport!: Promise<void>
+    await act(async () => {
+      ownerExport = controllerRef.current!.exportTrack(request)
+      await vi.waitFor(() => expect(exportVideo).toHaveBeenCalledOnce())
+    })
+
+    let replacementSettled = false
+    let replacementWait!: Promise<void>
+    await act(async () => {
+      replacementWait = controllerRef.current!.cancelExportAndWait().then(() => {
+        cleanupOrder.push('settled')
+        replacementSettled = true
+      })
+      await Promise.resolve()
+    })
+
+    expect(ownerSignal?.aborted).toBe(true)
+    expect(replacementSettled).toBe(false)
+    expect(mapHandle.resetSize).not.toHaveBeenCalled()
+    expect(addToast).not.toHaveBeenCalled()
+
+    await act(async () => {
+      rejectAbortedExport()
+      await Promise.all([ownerExport, replacementWait])
+    })
+
+    expect(cleanupOrder).toEqual(['reset', 'settled'])
+    expect(controllerRef.current).toMatchObject({
+      isExporting: false,
+      exportProgress: 0,
+      exportState: 'idle',
+    })
+    expect(addToast).not.toHaveBeenCalled()
+  })
+
+  it('wires descendant error capture through settlement before boundary remount', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    let resolveHeldExport!: (result: {
+      buffer: ArrayBuffer
+      filename: string
+      mimeType: string
+    }) => void
+    exportVideo.mockImplementation(() => new Promise((resolve) => {
+      resolveHeldExport = resolve
+    }))
+    const mapHandle = createMapHandle()
+    const addToast = vi.fn()
+    const setPlaybackProgress = vi.fn()
+    const controllerRef: { current: ReturnType<typeof useExportController> | null } = { current: null }
+    let crashWorkspace!: () => void
+
+    function CrashingWorkspace({ shouldCrash }: { shouldCrash: boolean }) {
+      if (shouldCrash) throw new Error('workspace crashed')
+      return createElement('p', null, 'Recovered workspace')
+    }
+
+    function IntegratedHarness() {
+      const [shouldCrash, setShouldCrash] = useState(false)
+      const controller = useExportController({
+        track,
+        scenes: [],
+        transitionDuration: 0.03,
+        mapViewRef: { current: mapHandle },
+        t: (key) => key,
+        addToast,
+        pausePlayback: vi.fn(),
+        setPlaybackProgress,
+        playbackProgress: 0,
+      })
+      useEffect(() => {
+        controllerRef.current = controller
+        crashWorkspace = () => setShouldCrash(true)
+      }, [controller])
+
+      return createElement(
+        TestErrorBoundary,
+        {
+          onError: controller.invalidateExportSession,
+          onReset: async () => {
+            await controller.cancelExportAndWait()
+            setShouldCrash(false)
+            controller.resetExportSession()
+          },
+        },
+        createElement(CrashingWorkspace, { shouldCrash }),
+      )
+    }
+
+    container = document.createElement('div')
+    document.body.append(container)
+    root = createRoot(container)
+    await act(() => root?.render(createElement(IntegratedHarness)))
+    let ownerExport!: Promise<void>
+    await act(async () => {
+      ownerExport = controllerRef.current!.exportTrack(request)
+      await vi.waitFor(() => expect(exportVideo).toHaveBeenCalledOnce())
+    })
+    await act(() => crashWorkspace())
+
+    const retry = [...document.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === 'Try Again')
+    if (!retry) throw new Error('Missing integrated recovery button')
+    expect(controllerRef.current?.isExporting).toBe(true)
+
+    await act(() => retry.click())
+    expect(retry.disabled).toBe(true)
+    expect(document.body.textContent).not.toContain('Recovered workspace')
+
+    await act(async () => {
+      resolveHeldExport({
+        buffer: new Uint8Array([1, 2, 3]).buffer,
+        filename: 'Travelback - stale.mp4',
+        mimeType: 'video/mp4',
+      })
+      await ownerExport
+    })
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Recovered workspace'))
+    expect(mapHandle.resetSize).toHaveBeenCalledOnce()
+    expect(downloadVideo).not.toHaveBeenCalled()
+    expect(addToast).not.toHaveBeenCalled()
+    expect(setPlaybackProgress).not.toHaveBeenCalled()
+    expect(controllerRef.current).toMatchObject({
+      isExporting: false,
+      exportState: 'idle',
+      exportedVideoUrl: null,
+      exportedVideoFilename: null,
+    })
+  })
+
+  it('invalidates a held encoder at error capture and authorizes no late callbacks or results', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    let resolveHeldExport!: (result: {
+      buffer: ArrayBuffer
+      filename: string
+      mimeType: string
+    }) => void
+    let ownerSignal: AbortSignal | undefined
+    exportVideo.mockImplementation((...args: unknown[]) => {
+      ownerSignal = args[6] as AbortSignal
+      return new Promise((resolve) => {
+        resolveHeldExport = resolve
+      })
+    })
+    const createObjectURL = vi.fn(() => 'blob:stale-video')
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL })
+    const mapHandle = createMapHandle()
+    const { addToast, controllerRef, setPlaybackProgress } = await renderController(mapHandle)
+
+    let ownerExport!: Promise<void>
+    await act(async () => {
+      ownerExport = controllerRef.current!.exportTrack(request)
+      await vi.waitFor(() => expect(exportVideo).toHaveBeenCalledOnce())
+    })
+
+    const renderFrame = exportVideo.mock.calls[0]?.[3] as (
+      progress: number,
+      cameraState: unknown,
+    ) => Promise<void>
+    const reportProgress = exportVideo.mock.calls[0]?.[5] as (progress: number) => void
+
+    controllerRef.current!.invalidateExportSession()
+
+    expect(ownerSignal?.aborted).toBe(true)
+    await expect(renderFrame(0.5, {})).rejects.toMatchObject({ name: 'AbortError' })
+    reportProgress(0.5)
+    expect(mapHandle.renderFrameAndWait).not.toHaveBeenCalled()
+    expect(setPlaybackProgress).not.toHaveBeenCalled()
+
+    let recoverySettled = false
+    let recoveryWait!: Promise<void>
+    await act(async () => {
+      recoveryWait = controllerRef.current!.cancelExportAndWait().then(() => {
+        recoverySettled = true
+      })
+      await Promise.resolve()
+    })
+    expect(recoverySettled).toBe(false)
+
+    await act(async () => {
+      resolveHeldExport({
+        buffer: new Uint8Array([1, 2, 3]).buffer,
+        filename: 'Travelback - stale.mp4',
+        mimeType: 'video/mp4',
+      })
+      await Promise.all([ownerExport, recoveryWait])
+    })
+
+    expect(recoverySettled).toBe(true)
+    expect(mapHandle.resetSize).toHaveBeenCalledOnce()
+    expect(downloadVideo).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(revokeObjectURL).not.toHaveBeenCalled()
+    expect(addToast).not.toHaveBeenCalled()
+    expect(controllerRef.current).toMatchObject({
+      isExporting: true,
+      exportState: 'exporting',
+      exportProgress: 0,
+      exportedVideoUrl: null,
+      exportedVideoBlob: null,
+      exportedVideoFilename: null,
+      downloadMethod: null,
+    })
+
+    await act(() => controllerRef.current!.resetExportSession())
+    expect(controllerRef.current).toMatchObject({
+      isExporting: false,
+      exportState: 'idle',
+      exportProgress: 0,
+      exportedVideoUrl: null,
+      exportedVideoBlob: null,
+      exportedVideoFilename: null,
+      downloadMethod: null,
+    })
+
+    exportVideo.mockRejectedValueOnce(new Error('fresh export reached encoder'))
+    await act(async () => {
+      await controllerRef.current!.exportTrack(request)
+    })
+    expect(exportVideo).toHaveBeenCalledTimes(2)
+    expect(consoleError).toHaveBeenCalledWith('Export failed:', 'fresh export reached encoder')
+  })
+
+  it('revokes a held download URL without publishing it after session invalidation', async () => {
+    const createObjectURL = vi.fn(() => 'blob:held-download')
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL })
+    exportVideo.mockResolvedValue({
+      buffer: new Uint8Array([4, 5, 6]).buffer,
+      filename: 'Travelback - held.mp4',
+      mimeType: 'video/mp4',
+    })
+    let releaseDownload!: () => void
+    downloadVideo.mockImplementation(() => new Promise((resolve) => {
+      releaseDownload = () => resolve({ saved: false, method: 'fallback' })
+    }))
+    const mapHandle = createMapHandle()
+    const { addToast, controllerRef, setPlaybackProgress } = await renderController(mapHandle)
+
+    let ownerExport!: Promise<void>
+    await act(async () => {
+      ownerExport = controllerRef.current!.exportTrack(request)
+      await vi.waitFor(() => expect(downloadVideo).toHaveBeenCalledOnce())
+    })
+    expect(createObjectURL).toHaveBeenCalledOnce()
+
+    controllerRef.current!.invalidateExportSession()
+    let recoveryWait!: Promise<void>
+    await act(async () => {
+      recoveryWait = controllerRef.current!.cancelExportAndWait()
+      await Promise.resolve()
+    })
+
+    await act(async () => {
+      releaseDownload()
+      await Promise.all([ownerExport, recoveryWait])
+    })
+
+    expect(revokeObjectURL).toHaveBeenCalledOnce()
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:held-download')
+    expect(addToast).not.toHaveBeenCalled()
+    expect(setPlaybackProgress).not.toHaveBeenCalled()
+    expect(controllerRef.current).toMatchObject({
+      exportState: 'exporting',
+      exportedVideoUrl: null,
+      exportedVideoBlob: null,
+      exportedVideoFilename: null,
+      downloadMethod: null,
+    })
+
+    await act(() => controllerRef.current!.resetExportSession())
+    expect(controllerRef.current).toMatchObject({
+      isExporting: false,
+      exportState: 'idle',
+      exportedVideoUrl: null,
+      exportedVideoBlob: null,
+      exportedVideoFilename: null,
+      downloadMethod: null,
+    })
+  })
+
+  it('retains ownership through cleanup and releases waiting replacements afterward', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
     let finishCleanup!: () => void
     const cleanupWait = new Promise<boolean>((resolve) => {
@@ -192,10 +568,17 @@ describe('useExportController lifecycle', () => {
       await vi.waitFor(() => expect(waitForIdle).toHaveBeenCalledTimes(2))
     })
 
+    let replacementSettled = false
+    let replacementWait!: Promise<void>
     await act(async () => {
+      replacementWait = controllerRef.current!.cancelExportAndWait().then(() => {
+        replacementSettled = true
+      })
       await controllerRef.current!.exportTrack(request)
+      await Promise.resolve()
     })
 
+    expect(replacementSettled).toBe(false)
     expect(exportVideo).toHaveBeenCalledOnce()
     expect(pausePlayback).toHaveBeenCalledOnce()
     expect(mapHandle.resize).toHaveBeenCalledOnce()
@@ -203,8 +586,9 @@ describe('useExportController lifecycle', () => {
 
     await act(async () => {
       finishCleanup()
-      await firstExport
+      await Promise.all([firstExport, replacementWait])
     })
+    expect(replacementSettled).toBe(true)
     await act(async () => {
       await controllerRef.current!.exportTrack(request)
     })

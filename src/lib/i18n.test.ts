@@ -43,6 +43,17 @@ describe('i18n locale key parity', () => {
     }
   })
 
+  it('provides a localized export-duration range message in every locale', () => {
+    for (const locale of locales) {
+      const message = translations[locale]['export.durationRange']
+        .replace('{min}', '5')
+        .replace('{max}', '180')
+      expect(message).toContain('5')
+      expect(message).toContain('180')
+      expect(message).not.toMatch(/\{(?:min|max)\}/)
+    }
+  })
+
   it('keeps the legacy Takeout illustration conditional and format-neutral', () => {
     const guide = readFileSync(
       new URL('../../public/guide/google-takeout-export.svg', import.meta.url),
@@ -167,6 +178,14 @@ describe('i18n locale key parity', () => {
     expect(translations.ja['export.readyDescription']).toContain('まだ保存されていません')
     expect(translations.zh['export.readyDescription']).toContain('尚未保存')
     expect(translations.es['export.readyDescription']).toContain('aún no se ha guardado')
+  })
+
+  it('names the exact localized Download MP4 action in save-failure recovery', () => {
+    for (const locale of locales) {
+      expect(translations[locale]['app.exportSaveFailed']).toContain(
+        translations[locale]['export.download'],
+      )
+    }
   })
 
   it('describes fallback completion as a download start in every locale', () => {

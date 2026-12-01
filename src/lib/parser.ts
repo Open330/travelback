@@ -5,6 +5,8 @@ import {
   parseOptionalNumber,
   parseOptionalDate,
   assertPointBudget,
+  createPointBudget,
+  consumePointBudget,
   ParseError,
   MAX_TRACK_POINTS,
   MAX_FILE_SIZE,
@@ -61,7 +63,9 @@ function extractPointsFromGeoJSON(geojson: GeoJSON.FeatureCollection): { points:
     if (points.length > 0) {
       segmentStartIndices.push(points.length)
     }
-    points.push(...nextPoints)
+    for (const point of nextPoints) {
+      points.push(point)
+    }
   }
 
   const flushPendingPointSegment = () => {
@@ -137,23 +141,134 @@ function extractPointsFromGeoJSON(geojson: GeoJSON.FeatureCollection): { points:
   }
 }
 
-function stripXmlEntities(text: string): string {
-  return text
-    .replace(/<!DOCTYPE[\s\S]*?\]>/gi, '')
-    .replace(/<!DOCTYPE[^>]*>/gi, '')
-    .replace(/<!ENTITY[\s\S]*?>/gi, '')
+function isXmlWhitespace(char: string): boolean {
+  return char === ' ' || char === '\t' || char === '\n' || char === '\r'
+}
+
+function isPlausibleXmlNameStart(char: string | undefined): boolean {
+  if (!char) return false
+  const code = char.charCodeAt(0)
+  return char === ':' ||
+    char === '_' ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code >= 0x80
+}
+
+function findXmlTagEnd(text: string, startIndex: number): { nextIndex: number; selfClosing: boolean } | null {
+  let quote = ''
+  let lastSignificantChar = ''
+
+  for (let index = startIndex; index < text.length; index++) {
+    const char = text[index]
+    if (quote) {
+      if (char === quote) quote = ''
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      continue
+    }
+    if (char === '>') {
+      return {
+        nextIndex: index + 1,
+        selfClosing: lastSignificantChar === '/',
+      }
+    }
+    if (!isXmlWhitespace(char)) lastSignificantChar = char
+  }
+
+  return null
+}
+
+function findXmlDeclarationEnd(text: string, startIndex: number): number {
+  let quote = ''
+  let subsetDepth = 0
+
+  for (let index = startIndex; index < text.length; index++) {
+    const char = text[index]
+    if (quote) {
+      if (char === quote) quote = ''
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      continue
+    }
+    if (char === '[') {
+      subsetDepth++
+      continue
+    }
+    if (char === ']' && subsetDepth > 0) {
+      subsetDepth--
+      continue
+    }
+    if (char === '>' && subsetDepth === 0) return index + 1
+  }
+
+  return text.length
+}
+
+function matchesAsciiCaseInsensitive(text: string, startIndex: number, expected: string): boolean {
+  if (startIndex + expected.length > text.length) return false
+  for (let offset = 0; offset < expected.length; offset++) {
+    if ((text.charCodeAt(startIndex + offset) | 32) !== (expected.charCodeAt(offset) | 32)) {
+      return false
+    }
+  }
+  return true
 }
 
 function preflightXml(text: string, formatName: string): void {
-  if (/<!DOCTYPE|<!ENTITY/i.test(text)) {
-    throw new ParseError(`Invalid ${formatName}: XML entity declarations are not supported`, 'XML_PARSE_ERROR')
-  }
-
   let tagCount = 0
   let depth = 0
-  for (const match of text.matchAll(/<\s*(\/?)([A-Za-z_][\w:.-]*)([^>]*)>/g)) {
-    const [, closing, tagName, rest] = match
-    if (tagName.startsWith('!') || tagName.startsWith('?')) continue
+  let index = 0
+  while (index < text.length) {
+    const tagStart = text.indexOf('<', index)
+    if (tagStart === -1) break
+
+    if (text.startsWith('<!--', tagStart)) {
+      const commentEnd = text.indexOf('-->', tagStart + 4)
+      index = commentEnd === -1 ? text.length : commentEnd + 3
+      continue
+    }
+    if (text.startsWith('<![CDATA[', tagStart)) {
+      const cdataEnd = text.indexOf(']]>', tagStart + 9)
+      index = cdataEnd === -1 ? text.length : cdataEnd + 3
+      continue
+    }
+    if (text.startsWith('<?', tagStart)) {
+      const processingInstructionEnd = text.indexOf('?>', tagStart + 2)
+      index = processingInstructionEnd === -1 ? text.length : processingInstructionEnd + 2
+      continue
+    }
+    if (text.startsWith('<!', tagStart)) {
+      const declarationNameStart = tagStart + 2
+      if (
+        matchesAsciiCaseInsensitive(text, declarationNameStart, 'DOCTYPE') ||
+        matchesAsciiCaseInsensitive(text, declarationNameStart, 'ENTITY')
+      ) {
+        throw new ParseError(`Invalid ${formatName}: XML entity declarations are not supported`, 'XML_PARSE_ERROR')
+      }
+      index = findXmlDeclarationEnd(text, tagStart + 2)
+      continue
+    }
+
+    let nameStart = tagStart + 1
+    let closing = false
+    if (text[nameStart] === '/') {
+      closing = true
+      nameStart++
+    }
+    while (isXmlWhitespace(text[nameStart])) nameStart++
+    if (!isPlausibleXmlNameStart(text[nameStart])) {
+      index = tagStart + 1
+      continue
+    }
+
+    const tagEnd = findXmlTagEnd(text, nameStart + 1)
+    if (!tagEnd) break
+    index = tagEnd.nextIndex
     tagCount++
     if (tagCount > XML_MAX_TAGS) {
       throw new ParseError(`Invalid ${formatName}: XML document is too complex`, 'XML_PARSE_ERROR')
@@ -162,7 +277,7 @@ function preflightXml(text: string, formatName: string): void {
       depth = Math.max(0, depth - 1)
       continue
     }
-    if (rest.trim().endsWith('/')) continue
+    if (tagEnd.selfClosing) continue
     depth++
     if (depth > XML_MAX_NESTING_DEPTH) {
       throw new ParseError(`Invalid ${formatName}: XML nesting is too deep`, 'XML_PARSE_ERROR')
@@ -171,50 +286,149 @@ function preflightXml(text: string, formatName: string): void {
 }
 
 function parseXml(text: string, formatName: string): Document {
-  // Reject dangerous constructs first, then sanitize as defense-in-depth.
-  // preflightXml is the primary rejection guard on the raw input;
-  // stripXmlEntities removes any entities that slipped past for DOMParser safety.
+  // Reject dangerous active declarations before handing the unchanged source
+  // to DOMParser. The lexical pass deliberately skips inert comments, CDATA,
+  // and processing instructions before classifying declaration openers.
   preflightXml(text, formatName)
-  const safeText = stripXmlEntities(text)
-  const doc = new DOMParser().parseFromString(safeText, 'application/xml')
+  const doc = new DOMParser().parseFromString(text, 'application/xml')
   const parseError = doc.querySelector('parsererror')
   if (parseError) throw new ParseError(`Invalid ${formatName}: XML parse error`, 'XML_PARSE_ERROR')
   return doc
 }
 
-export function parseGPX(text: string): Track {
-  const doc = parseXml(text, 'GPX')
-  const segments = Array.from(doc.getElementsByTagName('trkseg'))
-    .map((segment) => Array.from(segment.getElementsByTagName('trkpt'))
-      .map<TrackPoint | null>((point) => {
-        const lat = parseOptionalNumber(point.getAttribute('lat'))
-        const lng = parseOptionalNumber(point.getAttribute('lon'))
-        if (lat == null || lng == null || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null
-        const children = Array.from(point.children)
-        const elevationText = children.find(c => c.localName === 'ele')?.textContent
-        const timeText = children.find(c => c.localName === 'time')?.textContent
-        return {
-          lat,
-          lng,
-          ele: parseOptionalNumber(elevationText),
-          time: parseOptionalDate(timeText),
-        }
-      })
-      .filter((point): point is TrackPoint => point !== null))
-    .filter((segment) => segment.length > 0)
+function isOwnedGpxElement(
+  element: Element,
+  localName: string,
+  namespaceUri: string | null,
+): boolean {
+  return element.localName === localName && element.namespaceURI === namespaceUri
+}
 
-  const { points, segmentStartIndices } = segments.length > 0
-    ? segments.reduce<{ points: TrackPoint[]; segmentStartIndices: number[] }>((acc, segment) => {
-        if (acc.points.length > 0) {
-          acc.segmentStartIndices.push(acc.points.length)
+function hasOwnedGpxAncestor(
+  element: Element,
+  localName: string,
+  namespaceUri: string | null,
+): boolean {
+  let ancestor = element.parentElement
+  while (ancestor) {
+    if (isOwnedGpxElement(ancestor, localName, namespaceUri)) return true
+    ancestor = ancestor.parentElement
+  }
+  return false
+}
+
+function findOwnedXmlDirectChildText(
+  doc: Document,
+  parentLocalName: string,
+  childLocalName: string,
+): string | null | undefined {
+  const root = doc.documentElement
+  const namespaceUri = root.namespaceURI
+  const parents = doc.getElementsByTagNameNS('*', parentLocalName)
+
+  for (let parentIndex = 0; parentIndex < parents.length; parentIndex++) {
+    const parent = parents[parentIndex]
+    let ancestor: Element | null = parent
+    let hasOwnedAncestry = false
+    while (ancestor) {
+      if (ancestor.namespaceURI !== namespaceUri) break
+      if (ancestor === root) {
+        hasOwnedAncestry = true
+        break
+      }
+      ancestor = ancestor.parentElement
+    }
+    if (!hasOwnedAncestry) continue
+
+    for (let childIndex = 0; childIndex < parent.children.length; childIndex++) {
+      const child = parent.children[childIndex]
+      if (child.localName === childLocalName && child.namespaceURI === namespaceUri) {
+        return child.textContent
+      }
+    }
+  }
+
+  return undefined
+}
+
+function extractPointsFromGpxSegments(
+  doc: Document,
+  maxPoints?: number,
+): { points: TrackPoint[]; segmentStartIndices: number[] } | null {
+  const namespaceUri = doc.documentElement.namespaceURI
+  const segments = Array.from(doc.getElementsByTagNameNS('*', 'trkseg'))
+    .filter((element) => element.namespaceURI === namespaceUri)
+  if (segments.length === 0) return null
+
+  // Validate the segment tree before reading any point attributes. Descendant
+  // extraction from nested segments would otherwise multiply the same
+  // physical points once per ancestor.
+  for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
+    if (hasOwnedGpxAncestor(segments[segmentIndex], 'trkseg', namespaceUri)) {
+      throw new ParseError('Invalid GPX: nested track segments are not supported', 'XML_PARSE_ERROR')
+    }
+  }
+
+  const budget = createPointBudget(maxPoints)
+  const points: TrackPoint[] = []
+  const segmentStartIndices: number[] = []
+
+  for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
+    const segment = segments[segmentIndex]
+    const segmentPointStart = points.length
+    for (let childIndex = 0; childIndex < segment.children.length; childIndex++) {
+      const point = segment.children[childIndex]
+      if (!isOwnedGpxElement(point, 'trkpt', namespaceUri)) continue
+
+      const lat = parseOptionalNumber(point.getAttribute('lat'))
+      const lng = parseOptionalNumber(point.getAttribute('lon'))
+      if (
+        lat == null ||
+        lng == null ||
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng) ||
+        Math.abs(lat) > 90 ||
+        Math.abs(lng) > 180
+      ) {
+        continue
+      }
+
+      // Reserve capacity after coordinate validation but before optional
+      // field traversal or TrackPoint allocation.
+      consumePointBudget(budget)
+      let elevationText: string | null | undefined = undefined
+      let timeText: string | null | undefined = undefined
+      for (let pointChildIndex = 0; pointChildIndex < point.children.length; pointChildIndex++) {
+        const pointChild = point.children[pointChildIndex]
+        if (isOwnedGpxElement(pointChild, 'ele', namespaceUri) && elevationText === undefined) {
+          elevationText = pointChild.textContent
+        } else if (isOwnedGpxElement(pointChild, 'time', namespaceUri) && timeText === undefined) {
+          timeText = pointChild.textContent
         }
-        assertPointBudget(acc.points, segment.length)
-        acc.points.push(...segment)
-        return acc
-      }, { points: [], segmentStartIndices: [] })
+      }
+      points.push({
+        lat,
+        lng,
+        ele: parseOptionalNumber(elevationText),
+        time: parseOptionalDate(timeText),
+      })
+    }
+    if (segmentPointStart > 0 && points.length > segmentPointStart) {
+      segmentStartIndices.push(segmentPointStart)
+    }
+  }
+
+  return points.length > 0 ? { points, segmentStartIndices } : null
+}
+
+export function parseGPX(text: string, maxPoints?: number): Track {
+  const doc = parseXml(text, 'GPX')
+  const semanticTrack = extractPointsFromGpxSegments(doc, maxPoints)
+  const { points, segmentStartIndices } = semanticTrack
+    ? semanticTrack
     : extractPointsFromGeoJSON(gpx(doc) as GeoJSON.FeatureCollection)
-  const explicitName = normalizeImportedTrackName(doc.querySelector('trk > name')?.textContent)
-    ?? normalizeImportedTrackName(doc.querySelector('metadata > name')?.textContent)
+  const explicitName = normalizeImportedTrackName(findOwnedXmlDirectChildText(doc, 'trk', 'name'))
+    ?? normalizeImportedTrackName(findOwnedXmlDirectChildText(doc, 'metadata', 'name'))
   return {
     name: explicitName ?? 'GPX Track',
     points,
@@ -227,8 +441,8 @@ export function parseKML(text: string): Track {
   const doc = parseXml(text, 'KML')
   const geojson = kml(doc)
   const { points, segmentStartIndices } = extractPointsFromGeoJSON(geojson as GeoJSON.FeatureCollection)
-  const explicitName = normalizeImportedTrackName(doc.querySelector('Document > name')?.textContent)
-    ?? normalizeImportedTrackName(doc.querySelector('Placemark > name')?.textContent)
+  const explicitName = normalizeImportedTrackName(findOwnedXmlDirectChildText(doc, 'Document', 'name'))
+    ?? normalizeImportedTrackName(findOwnedXmlDirectChildText(doc, 'Placemark', 'name'))
   return {
     name: explicitName ?? 'KML Track',
     points,

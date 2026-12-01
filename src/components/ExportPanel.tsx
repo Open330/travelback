@@ -41,6 +41,20 @@ function clampExportDuration(value: number): number {
   return Math.max(EXPORT_LIMITS.duration.min, Math.min(value, EXPORT_LIMITS.duration.max))
 }
 
+function parseExportDurationDraft(value: string): number | null {
+  const normalized = value.trim()
+  if (!/^\d+$/.test(normalized)) return null
+  const parsed = Number(normalized)
+  if (
+    !Number.isSafeInteger(parsed)
+    || parsed < EXPORT_LIMITS.duration.min
+    || parsed > EXPORT_LIMITS.duration.max
+  ) {
+    return null
+  }
+  return parsed
+}
+
 /** Cache for codec support results — scoped to component state so it
  *  re-probes after browser updates that add/remove codec support. */
 const initialCodecSupport: Record<VideoCodec, boolean | null> = { h264: null, h265: null, av1: null }
@@ -86,6 +100,7 @@ export default function ExportPanel({
   const formId = useId()
   const resolutionId = `${formId}-resolution`
   const durationId = `${formId}-duration`
+  const durationErrorId = `${formId}-duration-error`
   const qualityId = `${formId}-quality`
   const codecId = `${formId}-codec`
   const fpsId = `${formId}-fps`
@@ -93,7 +108,9 @@ export default function ExportPanel({
   const [resolutionIdx, setResolutionIdx] = useState(1)
   const [codec, setCodec] = useState<VideoCodec>('h264')
   const [fps, setFps] = useState(30)
-  const [duration, setDuration] = useState(playbackDuration ?? 30)
+  const [durationDraft, setDurationDraft] = useState(() => String(clampExportDuration(playbackDuration ?? 30)))
+  const [durationError, setDurationError] = useState(false)
+  const durationInputRef = useRef<HTMLInputElement>(null)
   const panelOpenedRef = useRef(false)
   const cancelExportButtonRef = useRef<HTMLButtonElement>(null)
   const idleHeadingRef = useRef<HTMLHeadingElement>(null)
@@ -103,8 +120,10 @@ export default function ExportPanel({
   useEffect(() => {
     if (isOpen) {
       if (!panelOpenedRef.current && playbackDuration != null) {
+        const nextDuration = clampExportDuration(playbackDuration)
         // eslint-disable-next-line react-hooks/set-state-in-effect -- intentionally sync derived state from prop once on panel open
-        setDuration(clampExportDuration(playbackDuration))
+        setDurationDraft(String(nextDuration))
+        setDurationError(false)
       }
       panelOpenedRef.current = true
     } else {
@@ -120,27 +139,35 @@ export default function ExportPanel({
 
   const selectedResolution = RESOLUTION_PRESETS[resolutionIdx] ?? RESOLUTION_PRESETS[0]
   const bitrate = QUALITY_MAP[quality] ?? 8
-  const safeDuration = clampExportDuration(duration)
+  const prospectiveDuration = parseExportDurationDraft(durationDraft)
   const safeBitrate = Math.max(EXPORT_LIMITS.bitrate.min, Math.min(bitrate, EXPORT_LIMITS.bitrate.max))
   const codecConfigKey = `${selectedResolution.width}x${selectedResolution.height}@${safeBitrate}`
   const currentCodecSupport = codecSupport.configKey === codecConfigKey
     ? codecSupport.results
     : initialCodecSupport
-  const estimatedOutputBytes = estimateEncodedBytes(safeDuration, safeBitrate)
-  const estimatedOutputMb = estimatedOutputBytes / 1024 / 1024
-  const estimatedMemoryBytes = estimateExportMemoryBytes({
-    resolution: selectedResolution,
-    duration: safeDuration,
-    fps,
-    bitrate: safeBitrate,
-  })
-  const estimatedMemoryMb = estimatedMemoryBytes / 1024 / 1024
+  const estimatedOutputBytes = prospectiveDuration == null
+    ? null
+    : estimateEncodedBytes(prospectiveDuration, safeBitrate)
+  const estimatedOutputMb = estimatedOutputBytes == null ? null : estimatedOutputBytes / 1024 / 1024
+  const estimatedMemoryBytes = prospectiveDuration == null
+    ? null
+    : estimateExportMemoryBytes({
+        resolution: selectedResolution,
+        duration: prospectiveDuration,
+        fps,
+        bitrate: safeBitrate,
+      })
+  const estimatedMemoryMb = estimatedMemoryBytes == null ? null : estimatedMemoryBytes / 1024 / 1024
   const localExportTestStubEnabled = isLocalExportTestStubEnabled()
-  const exportTooLarge = estimatedOutputBytes > MAX_IN_MEMORY_EXPORT_BYTES || estimatedMemoryBytes > MAX_IN_MEMORY_EXPORT_BYTES
+  const exportTooLarge = (
+    estimatedOutputBytes != null
+    && estimatedMemoryBytes != null
+    && (estimatedOutputBytes > MAX_IN_MEMORY_EXPORT_BYTES || estimatedMemoryBytes > MAX_IN_MEMORY_EXPORT_BYTES)
+  )
   const codecStatus = currentCodecSupport[codec]
   const codecPending = codecStatus == null && !localExportTestStubEnabled
   const codecUnavailable = codecStatus === false && !localExportTestStubEnabled
-  const canStartExport = !codecPending && !codecUnavailable && !exportTooLarge
+  const canStartExport = prospectiveDuration != null && !codecPending && !codecUnavailable && !exportTooLarge
 
   const touchStartRef = useRef<{ x: number; y: number } | null>(null)
   const clearTouchStart = useCallback(() => {
@@ -186,7 +213,9 @@ export default function ExportPanel({
     return 3.0
   })()
   const codecScale = codec === 'av1' ? 2.5 : codec === 'h265' ? 1.5 : 1.0
-  const estimatedSeconds = Math.max(1, Math.round(duration * 0.5 * resScale * codecScale))
+  const estimatedSeconds = prospectiveDuration == null
+    ? null
+    : Math.max(1, Math.round(prospectiveDuration * 0.5 * resScale * codecScale))
 
   useEffect(() => {
     if (!isOpen) return
@@ -217,13 +246,47 @@ export default function ExportPanel({
     return () => { cancelled = true }
   }, [codecConfigKey, isOpen, safeBitrate, selectedResolution.height, selectedResolution.width])
 
+  const commitDurationDraft = useCallback((focusOnError = false): number | null => {
+    const parsed = parseExportDurationDraft(durationDraft)
+    if (parsed == null) {
+      setDurationError(true)
+      if (focusOnError) {
+        requestAnimationFrame(() => durationInputRef.current?.focus({ preventScroll: true }))
+      }
+      return null
+    }
+
+    setDurationDraft(String(parsed))
+    setDurationError(false)
+    return parsed
+  }, [durationDraft])
+
   const handleExport = useCallback(() => {
-    if (!canStartExport) return
+    const requestedDuration = commitDurationDraft(true)
+    if (requestedDuration == null || codecPending || codecUnavailable) return
     const resolution = selectedResolution
-    onExport({ resolution, codec, fps, duration: safeDuration, bitrate: safeBitrate })
-  }, [onExport, selectedResolution, codec, fps, safeDuration, safeBitrate, canStartExport])
+    const requestedOutputBytes = estimateEncodedBytes(requestedDuration, safeBitrate)
+    const requestedMemoryBytes = estimateExportMemoryBytes({
+      resolution,
+      duration: requestedDuration,
+      fps,
+      bitrate: safeBitrate,
+    })
+    if (
+      requestedOutputBytes > MAX_IN_MEMORY_EXPORT_BYTES
+      || requestedMemoryBytes > MAX_IN_MEMORY_EXPORT_BYTES
+    ) {
+      return
+    }
+    onExport({ resolution, codec, fps, duration: requestedDuration, bitrate: safeBitrate })
+  }, [codec, codecPending, codecUnavailable, commitDurationDraft, fps, onExport, safeBitrate, selectedResolution])
 
   const [shareError, setShareError] = useState(false)
+
+  const handleResetExport = useCallback(() => {
+    setShareError(false)
+    onResetExport()
+  }, [onResetExport])
 
   const handleShare = useCallback(async () => {
     if (!exportedVideoBlob) return
@@ -369,7 +432,7 @@ export default function ExportPanel({
               )}
               <button
                 type="button"
-                onClick={onResetExport}
+                onClick={handleResetExport}
                 className="gi inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 px-4 py-2.5 text-sm font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[rgb(var(--gl))]"
                 style={{ color: 'var(--t1)' }}
               >
@@ -386,12 +449,12 @@ export default function ExportPanel({
                   {t('export.share')}
                 </button>
               )}
-              {shareError && (
-                <p role="alert" className="col-span-full text-xs" style={{ color: 'var(--warn-fg)' }}>
-                  {t('export.shareFailed')}
-                </p>
-              )}
             </div>
+            {shareError && (
+              <p role="alert" className="mt-2 w-full text-xs" style={{ color: 'var(--warn-fg)' }}>
+                {t('export.shareFailed')}
+              </p>
+            )}
           </div>
         ) : isExporting ? (
           <div>
@@ -402,7 +465,7 @@ export default function ExportPanel({
               <div className="h-full rounded-full" style={{ width: `${exportProgress * 100}%`, background: 'rgb(var(--gl))', transition: 'width 50ms linear' }} />
             </div>
             {(() => {
-              const clampedDuration = Math.max(EXPORT_LIMITS.duration.min, Math.min(duration, EXPORT_LIMITS.duration.max))
+              const clampedDuration = prospectiveDuration ?? EXPORT_LIMITS.duration.min
               const clampedFps = Math.max(EXPORT_LIMITS.fps.min, Math.min(fps, EXPORT_LIMITS.fps.max))
               const totalFrames = Math.ceil(clampedDuration * clampedFps)
               return (
@@ -437,19 +500,37 @@ export default function ExportPanel({
               <div>
                 <label htmlFor={durationId} className="vitro-label mb-1 block text-sm font-medium">{t('export.duration')}</label>
                 <input
+                  ref={durationInputRef}
                   id={durationId}
                   type="number"
                   min={EXPORT_LIMITS.duration.min}
                   max={EXPORT_LIMITS.duration.max}
-                  value={duration}
+                  step={1}
+                  value={durationDraft}
+                  aria-invalid={durationError}
+                  aria-describedby={durationError ? durationErrorId : undefined}
                   onChange={e => {
-                    const parsed = parseInt(e.target.value, 10)
-                    setDuration(Number.isFinite(parsed)
-                      ? Math.max(EXPORT_LIMITS.duration.min, Math.min(EXPORT_LIMITS.duration.max, parsed))
-                      : duration)
+                    const nextDraft = e.target.value
+                    setDurationDraft(nextDraft)
+                    if (durationError && parseExportDurationDraft(nextDraft) != null) {
+                      setDurationError(false)
+                    }
+                  }}
+                  onBlur={() => commitDurationDraft()}
+                  onKeyDown={event => {
+                    if (event.key !== 'Enter') return
+                    event.preventDefault()
+                    commitDurationDraft(true)
                   }}
                   className="vitro-input min-h-11 w-full px-3 py-2 text-sm"
                 />
+                {durationError && (
+                  <p id={durationErrorId} role="alert" className="mt-1 text-xs" style={{ color: 'var(--warn-fg)' }}>
+                    {t('export.durationRange')
+                      .replace('{min}', String(EXPORT_LIMITS.duration.min))
+                      .replace('{max}', String(EXPORT_LIMITS.duration.max))}
+                  </p>
+                )}
               </div>
 
               <div>
@@ -507,7 +588,9 @@ export default function ExportPanel({
             <p className="mb-2 text-xs" style={{ color: 'var(--t4)' }}>
               {t('export.output')} {selectedResolution.width}×{selectedResolution.height} MP4
               {showAdvanced && <> ({CODEC_LABELS[codec]}) {t('export.at')} {bitrate} Mbps</>}
-              {' '}· ~{estimatedOutputMb.toFixed(0)} MB · ~{estimatedMemoryMb.toFixed(0)} MB {t('export.browserMemory')}
+              {' '}· {estimatedOutputMb == null || estimatedMemoryMb == null
+                ? '—'
+                : <>~{estimatedOutputMb.toFixed(0)} MB · ~{estimatedMemoryMb.toFixed(0)} MB {t('export.browserMemory')}</>}
             </p>
             {exportTooLarge && (
               <p role="alert" className="mb-2 text-xs" style={{ color: 'var(--warn-fg)' }}>
@@ -526,9 +609,11 @@ export default function ExportPanel({
             )}
             <p className="mb-4 text-xs" style={{ color: 'var(--t4)' }}>
               {t('export.estimatedTime')}{' '}
-              {estimatedSeconds >= 60
-                ? t('export.minutes').replace('{n}', String(Math.round(estimatedSeconds / 60)))
-                : t('export.seconds').replace('{n}', String(estimatedSeconds))}
+              {estimatedSeconds == null
+                ? '—'
+                : estimatedSeconds >= 60
+                  ? t('export.minutes').replace('{n}', String(Math.round(estimatedSeconds / 60)))
+                  : t('export.seconds').replace('{n}', String(estimatedSeconds))}
             </p>
 
             <button type="button" onClick={handleExport} disabled={!canStartExport} className="vitro-btn-primary min-h-11 w-full py-3 font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-60">

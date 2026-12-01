@@ -1,19 +1,21 @@
 'use client'
 
-import { useState, useEffect, useRef, useCallback, useMemo, forwardRef, useImperativeHandle } from 'react'
+import { useState, useEffect, useRef, useCallback, forwardRef, useImperativeHandle } from 'react'
 import * as maplibregl from 'maplibre-gl'
 import type { Track, TrackPoint, MapStyleKey, Scene } from '@/types'
 import { MAP_STYLES } from '@/types'
 import { interpolateAlongTrack, shortestLngDelta } from '@/lib/interpolate'
-import { computeCameraForProgress, computeSegmentLocalBearing, normalizeScenes, lerpCamera, linear } from '@/lib/camera'
+import { computeCameraForProgress, computeDefaultFollowCamera, normalizeScenes, lerpCamera, linear } from '@/lib/camera'
 import type { CameraState } from '@/lib/camera'
 import { useLocale } from '@/lib/i18n'
 import { basePath } from '@/lib/env'
 import {
+  buildReferenceGridData,
   buildFitBoundsCoordinates,
   buildTrailFrameGeometry,
   prepareTrackGeometry,
   type PreparedTrackGeometry,
+  type TrackDisplayBounds,
 } from '@/lib/map-geometry'
 import {
   applyExportPresentation,
@@ -23,6 +25,10 @@ import {
 } from '@/lib/map-export-presentation'
 import { MapRenderTimeoutError, mutateMapAndWaitForRender } from '@/lib/map-render'
 import { ExportError } from '@/lib/videoEncoder'
+import {
+  createMapLibreLocalePatch,
+  synchronizeMapLibreLocaleLabels,
+} from '@/lib/map-locale'
 
 interface MapViewProps {
   track: Track | null
@@ -43,6 +49,8 @@ interface MapViewProps {
 export interface MapViewHandle {
   getMap: () => maplibregl.Map | null
   getCanvas: () => HTMLCanvasElement | null
+  getCameraState?: () => CameraState | null
+  queueCameraRestoreAfterTrackHydration?: (state: CameraState) => void
   applyCameraState: (state: CameraState) => void
   renderFrameAndWait: (state: CameraState, progress: number, signal?: AbortSignal) => Promise<void>
   clearTrackArtifacts: () => void
@@ -54,7 +62,6 @@ export interface MapViewHandle {
 const ROUTE_COLOR = '#06b6d4'
 const TRAIL_COLOR = '#f97316'
 const MARKER_COLOR = '#ef4444'
-const LOOK_AHEAD_DISTANCE_METERS = 600
 const CAMERA_SMOOTHING = 0.1
 const BEARING_SMOOTHING = 0.04
 const SCENE_CAMERA_SMOOTHING = 0.7
@@ -108,8 +115,8 @@ function smoothCameraState(previous: CameraState, target: CameraState, factor: n
   return lerpCamera(previous, target, factor, linear, bearingFactor)
 }
 
-function buildFitBounds(points: TrackPoint[]): maplibregl.LngLatBounds {
-  const coordinates = buildFitBoundsCoordinates(points)
+function buildFitBounds(bounds: TrackDisplayBounds | null): maplibregl.LngLatBounds {
+  const coordinates = buildFitBoundsCoordinates(bounds)
   return coordinates
     ? new maplibregl.LngLatBounds(coordinates)
     : new maplibregl.LngLatBounds()
@@ -177,127 +184,7 @@ function readTrailHeadPosition(map: maplibregl.Map): [number, number] | null {
   return Number.isFinite(lng) && Number.isFinite(lat) ? [lng, lat] : null
 }
 
-function chooseReferenceGridStep(span: number): number {
-  if (span <= 0.02) return 0.0025
-  if (span <= 0.05) return 0.005
-  if (span <= 0.1) return 0.01
-  if (span <= 0.5) return 0.05
-  if (span <= 1.5) return 0.1
-  if (span <= 5) return 0.5
-  if (span <= 20) return 2
-  return 10
-}
-
-function buildReferenceGridData(track?: Track | null): GeoJSON.FeatureCollection {
-  const features: GeoJSON.Feature[] = []
-
-  if (!track || track.points.length === 0) {
-    for (let longitude = -150; longitude <= 150; longitude += 30) {
-      features.push({
-        type: 'Feature',
-        properties: { major: longitude === 0 ? 1 : 0 },
-        geometry: {
-          type: 'LineString',
-          coordinates: [
-            [longitude, -80],
-            [longitude, 80],
-          ],
-        },
-      })
-    }
-
-    for (let latitude = -60; latitude <= 60; latitude += 30) {
-      features.push({
-        type: 'Feature',
-        properties: { major: latitude === 0 ? 1 : 0 },
-        geometry: {
-          type: 'LineString',
-          coordinates: [
-            [-180, latitude],
-            [180, latitude],
-          ],
-        },
-      })
-    }
-
-    return {
-      type: 'FeatureCollection',
-      features,
-    }
-  }
-
-  let rawMinLng = Infinity
-  let rawMaxLng = -Infinity
-  let minLat = Infinity
-  let maxLat = -Infinity
-
-  for (const point of track.points) {
-    rawMinLng = Math.min(rawMinLng, point.lng)
-    rawMaxLng = Math.max(rawMaxLng, point.lng)
-    minLat = Math.min(minLat, point.lat)
-    maxLat = Math.max(maxLat, point.lat)
-  }
-
-  const crossesAntimeridian = rawMaxLng - rawMinLng > 180
-  let minLng = Infinity
-  let maxLng = -Infinity
-  for (const point of track.points) {
-    const lng = crossesAntimeridian && point.lng < 0 ? point.lng + 360 : point.lng
-    minLng = Math.min(minLng, lng)
-    maxLng = Math.max(maxLng, lng)
-  }
-
-  const span = Math.max(maxLng - minLng, maxLat - minLat, 0.01)
-  const step = chooseReferenceGridStep(span)
-  const majorEvery = 5
-  const lngMargin = Math.max(span * 1.5, step * 4)
-  const latMargin = Math.max(span * 1.5, step * 4)
-  const expandedMinLng = Math.max(crossesAntimeridian ? 0 : -180, minLng - lngMargin)
-  const expandedMaxLng = Math.min(crossesAntimeridian ? 360 : 180, maxLng + lngMargin)
-  const expandedMinLat = Math.max(-85, minLat - latMargin)
-  const expandedMaxLat = Math.min(85, maxLat + latMargin)
-
-  let longitudeIndex = 0
-  const lngCount = Math.ceil((expandedMaxLng + step / 2 - Math.floor(expandedMinLng / step) * step) / step)
-  for (let i = 0; i < lngCount; i++) {
-    const longitude = Math.floor(expandedMinLng / step) * step + i * step
-    features.push({
-      type: 'Feature',
-      properties: { major: longitudeIndex % majorEvery === 0 ? 1 : 0 },
-      geometry: {
-        type: 'LineString',
-        coordinates: [
-          [Number(longitude.toFixed(6)), expandedMinLat],
-          [Number(longitude.toFixed(6)), expandedMaxLat],
-        ],
-      },
-    })
-    longitudeIndex += 1
-  }
-
-  let latitudeIndex = 0
-  const latCount = Math.ceil((expandedMaxLat + step / 2 - Math.floor(expandedMinLat / step) * step) / step)
-  for (let i = 0; i < latCount; i++) {
-    const latitude = Math.floor(expandedMinLat / step) * step + i * step
-    features.push({
-      type: 'Feature',
-      properties: { major: latitudeIndex % majorEvery === 0 ? 1 : 0 },
-      geometry: {
-        type: 'LineString',
-        coordinates: [
-          [expandedMinLng, Number(latitude.toFixed(6))],
-          [expandedMaxLng, Number(latitude.toFixed(6))],
-        ],
-      },
-    })
-    latitudeIndex += 1
-  }
-
-  return {
-    type: 'FeatureCollection',
-    features,
-  }
-}
+const WORLD_REFERENCE_GRID_DATA = buildReferenceGridData(null)
 
 function addReferenceGridLayers(map: maplibregl.Map, mapStyleKey: MapStyleKey, gridData: GeoJSON.FeatureCollection) {
   if (!map.isStyleLoaded()) return
@@ -394,6 +281,7 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
   ref,
 ) {
   const { t } = useLocale()
+  const tRef = useRef(t)
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
   const markerEl = useRef<HTMLDivElement | null>(null)
@@ -419,14 +307,16 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
   const fitTrackOnReadyRef = useRef<Track | null>(null)
   const preparedTrackRef = useRef<PreparedMapTrack | null>(null)
   const retryCameraStateRef = useRef<CameraState | null>(null)
+  const queuedCameraRestoreRef = useRef<CameraState | null>(null)
   const [mapError, setMapError] = useState<string | null>(null)
   const [mapRetryNonce, setMapRetryNonce] = useState(0)
   const [readyStyleRevision, setReadyStyleRevision] = useState(0)
 
-  // Cache reference grid data keyed on track reference — avoids recomputing
-  // grid coordinates on every style change when the track hasn't changed.
-  const referenceGridData = useMemo(() => buildReferenceGridData(track), [track])
-  const referenceGridDataRef = useRef(referenceGridData)
+  const referenceGridDataRef = useRef<GeoJSON.FeatureCollection>(WORLD_REFERENCE_GRID_DATA)
+
+  useEffect(() => {
+    tRef.current = t
+  }, [t])
 
   useEffect(() => {
     scenesRef.current = scenes
@@ -440,10 +330,6 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
     suspendAutoCameraRef.current = suspendAutoCamera
     seekNonceRef.current = seekNonce
   }, [duration, followCamera, seekNonce, suspendAutoCamera, transitionDuration])
-
-  useEffect(() => {
-    referenceGridDataRef.current = referenceGridData
-  }, [referenceGridData])
 
   useEffect(() => {
     trackRef.current = track
@@ -514,8 +400,15 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
       return
     }
 
+    const cameraMode = followCameraRef.current ? 'follow' : 'manual'
+    if (cameraMode === 'follow') {
+      // Follow-on cleanup intentionally skips the captured export pose. Clear
+      // smoothing before touching MapLibre so the first interactive frame
+      // recomputes from current progress even if teardown interrupts resize.
+      lastCameraStateRef.current = null
+    }
     try {
-      restoreExportPresentation(map, container, snapshot)
+      restoreExportPresentation(map, container, snapshot, cameraMode)
     } catch {
       // Map teardown may race export cleanup. Inline dimensions are restored
       // before MapLibre is touched, and a removed map has no ratio to retain.
@@ -526,15 +419,37 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
   useImperativeHandle(ref, () => ({
     getMap: () => mapRef.current,
     getCanvas: () => mapRef.current?.getCanvas() ?? null,
+    getCameraState: () => {
+      const map = mapRef.current
+      if (!map) return null
+      const center = map.getCenter()
+      return {
+        center: [center.lng, center.lat],
+        zoom: map.getZoom(),
+        pitch: map.getPitch(),
+        bearing: map.getBearing(),
+      }
+    },
+    queueCameraRestoreAfterTrackHydration: (state: CameraState) => {
+      queuedCameraRestoreRef.current = {
+        ...state,
+        center: [...state.center] as [number, number],
+      }
+    },
     applyCameraState: (state: CameraState) => {
       const map = mapRef.current
       if (!map) return
+      const publishedState: CameraState = {
+        ...state,
+        center: [...state.center] as [number, number],
+      }
       map.jumpTo({
-        center: state.center as [number, number],
-        zoom: state.zoom,
-        pitch: state.pitch,
-        bearing: state.bearing,
+        center: publishedState.center,
+        zoom: publishedState.zoom,
+        pitch: publishedState.pitch,
+        bearing: publishedState.bearing,
       })
+      lastCameraStateRef.current = publishedState
     },
     renderFrameAndWait: (state: CameraState, progress: number, signal?: AbortSignal) => {
       const map = mapRef.current
@@ -576,6 +491,7 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
       })
     },
     clearTrackArtifacts: () => {
+      queuedCameraRestoreRef.current = null
       const map = mapRef.current
       if (!map) return
       removeTrackArtifacts(map)
@@ -592,7 +508,12 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
       const container = containerRef.current
       if (!map || !container) return
       if (!exportPresentationRef.current) {
-        exportPresentationRef.current = captureExportPresentation(map, container)
+        exportPresentationRef.current = captureExportPresentation(
+          map,
+          container,
+          'automatic',
+          followCameraRef.current ? 'follow' : 'manual',
+        )
       }
       applyExportPresentation(map, container, width, height)
     },
@@ -834,17 +755,7 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
       )
     }
 
-    return {
-      center: [result.point.lng, result.point.lat],
-      bearing: computeSegmentLocalBearing(
-        activeTrack,
-        cumulDistRef.current,
-        result,
-        LOOK_AHEAD_DISTANCE_METERS,
-      ),
-      pitch: 45,
-      zoom: 13,
-    }
+    return computeDefaultFollowCamera(activeTrack, cumulDistRef.current, result)
   }, [])
 
   const hydrateCurrentStyle = useCallback((
@@ -889,7 +800,18 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
       markerSource.setData(markerPointFeature(result.point))
       updateTrailSources(map, result.segmentIndex, result.point)
 
-      if (followCameraRef.current && !suspendAutoCameraRef.current) {
+      const queuedCameraRestore = queuedCameraRestoreRef.current
+      if (queuedCameraRestore) {
+        if (map.isMoving()) map.stop()
+        map.jumpTo({
+          center: queuedCameraRestore.center as [number, number],
+          zoom: queuedCameraRestore.zoom,
+          pitch: queuedCameraRestore.pitch,
+          bearing: queuedCameraRestore.bearing,
+        })
+        queuedCameraRestoreRef.current = null
+        lastCameraStateRef.current = null
+      } else if (followCameraRef.current && !suspendAutoCameraRef.current) {
         const targetCamera = computeCurrentTargetCamera(activeTrack, result)
         if (map.isMoving()) map.stop()
         map.jumpTo({
@@ -914,7 +836,10 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
           bearing: retryCameraState.bearing,
         })
       } else if (fitTrackOnReadyRef.current === activeTrack) {
-        map.fitBounds(buildFitBounds(activeTrack.points), { padding: 80, duration: 1000 })
+        map.fitBounds(
+          buildFitBounds(preparedTrack.geometry.displayBounds),
+          { padding: 80, duration: 1000 },
+        )
       }
 
       if (fitTrackOnReadyRef.current === activeTrack) {
@@ -944,6 +869,7 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
         style: MAP_STYLES[initialStyleKey].url,
         center: [0, 20],
         zoom: 2,
+        locale: createMapLibreLocalePatch(tRef.current),
         // preserveDrawingBuffer:true is required so that captureStream()/drawImage()
         // can read back the WebGL canvas during video export.  The trade-off is a
         // slight performance cost on every frame (the GPU must finish painting before
@@ -1069,6 +995,12 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
     }
   }, [hydrateCurrentStyle, isCurrentStyleRevision, mapRetryNonce, onMapInstanceChange, resetExportPresentation])
 
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+    synchronizeMapLibreLocaleLabels(map, createMapLibreLocalePatch(t))
+  }, [t])
+
   // Change map style. Each request owns a revision so a superseded callback
   // cannot attach route state to the current map/style.
   useEffect(() => {
@@ -1109,6 +1041,7 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
       lastCompletedTrailChunkIndexRef.current = -1
       fitTrackOnReadyRef.current = null
       preparedTrackRef.current = null
+      referenceGridDataRef.current = WORLD_REFERENCE_GRID_DATA
       retryCameraStateRef.current = null
     } else {
       const isNewTrack = preparedTrackRef.current?.track !== track
@@ -1116,10 +1049,12 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
       if (isNewTrack) {
         // Drop the previous coordinate graph before allocating its replacement.
         preparedTrackRef.current = null
+        const geometry = prepareTrackGeometry(track.points, track.segmentStartIndices)
         preparedTrackRef.current = {
           track,
-          geometry: prepareTrackGeometry(track.points, track.segmentStartIndices),
+          geometry,
         }
+        referenceGridDataRef.current = buildReferenceGridData(geometry.displayBounds)
       }
       lastCompletedTrailChunkIndexRef.current = -1
       if (isNewTrack) {

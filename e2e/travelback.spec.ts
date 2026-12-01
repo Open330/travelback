@@ -1,6 +1,7 @@
 import { test, expect, type Locator, type Page } from '@playwright/test'
 import path from 'node:path'
 import fs from 'node:fs'
+import { inspectMp4Video, parseTopLevelMp4Boxes } from './mp4-validation'
 
 const GPX_FIXTURE = path.resolve(__dirname, 'fixtures/sample.gpx')
 const KML_FIXTURE = path.resolve(__dirname, 'fixtures/korea-japan.kml')
@@ -175,6 +176,25 @@ async function expectProductionDebugApiAbsent(page: Page) {
 async function expectPublicMapReady(page: Page) {
   await expect(page.getByTestId('map-container').locator('canvas.maplibregl-canvas')).toBeVisible({ timeout: 20_000 })
   await expect(page.getByTestId('map-error')).toHaveCount(0)
+}
+
+async function readDebugMapLayerState(page: Page) {
+  return page.evaluate(() => {
+    type MapLayerState = {
+      hasRouteSource: boolean
+      hasTrailSource: boolean
+      hasRouteLayer: boolean
+      hasTrailLayer: boolean
+      hasMarker: boolean
+    }
+    type DebugWindow = Window & {
+      __travelbackDebug?: {
+        getMapState: () => MapLayerState | null
+      }
+    }
+
+    return (window as DebugWindow).__travelbackDebug?.getMapState() ?? null
+  })
 }
 
 /** Helper: upload a GPX file and wait for the track to load */
@@ -395,6 +415,52 @@ async function activeElementState(page: Page) {
   })
 }
 
+async function addJourneyCoordinates(
+  panel: Locator,
+  coordinates = ['37.5665, 126.9780', '37.5765, 126.9880'],
+) {
+  await expect(panel).toHaveAttribute('data-map-interaction-ready', 'true', { timeout: 30_000 })
+
+  const enableSearch = panel.getByTestId('journey-enable-search')
+  if (await enableSearch.count()) {
+    await enableSearch.click({ force: true })
+  }
+
+  const searchInput = panel.getByRole('combobox')
+  await expect(searchInput).toBeVisible({ timeout: 15_000 })
+
+  for (const coordinate of coordinates) {
+    await searchInput.fill(coordinate)
+    await searchInput.press('Enter')
+    const result = panel.getByRole('option')
+    await expect(result).toHaveCount(1)
+    await searchInput.press('ArrowDown')
+    await expect(searchInput).toHaveAttribute('aria-activedescendant', 'journey-search-option-0')
+    await searchInput.press('Enter')
+    await expect(searchInput).toHaveValue('')
+    await expect(result).toHaveCount(0)
+  }
+}
+
+async function expectVisibleInViewportAndHitOwned(
+  locator: Locator,
+  viewport: { width: number; height: number },
+) {
+  await expect(locator).toBeVisible({ timeout: 15_000 })
+  const box = await locator.boundingBox()
+  if (!box) throw new Error(`Missing geometry at ${viewport.width}x${viewport.height}`)
+
+  expect(box.x).toBeGreaterThanOrEqual(-0.5)
+  expect(box.y).toBeGreaterThanOrEqual(-0.5)
+  expect(box.x + box.width).toBeLessThanOrEqual(viewport.width + 0.5)
+  expect(box.y + box.height).toBeLessThanOrEqual(viewport.height + 0.5)
+  await expect.poll(() => locator.evaluate((element) => {
+    const box = element.getBoundingClientRect()
+    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+    return hit === element || (hit !== null && element.contains(hit))
+  }), { timeout: 10_000, intervals: [100, 200, 400] }).toBe(true)
+}
+
 test.describe('Travelback App', () => {
   test.beforeEach(async ({ page }) => {
     await page.addInitScript(() => {
@@ -440,6 +506,37 @@ test.describe('Travelback App', () => {
     // The file upload drop zone should be visible
     await expect(page.getByText('Drop a .json Google Timeline export, .gpx, or .kml file here')).toBeVisible({ timeout: 10_000 })
   })
+  test('short landing layout reserves a pointer-safe area below settings', async ({ page }) => {
+    const viewport = { width: 320, height: 480 }
+    await page.setViewportSize(viewport)
+    await page.goto('/')
+    await waitForApp(page)
+
+    const toolbar = page.getByTestId('global-toolbar')
+    const uploadCard = page.getByTestId('landing-upload-card')
+    const sample = page.getByRole('button', { name: 'Try with a sample trip' })
+    const browse = page.getByRole('button', { name: 'Browse files to upload' })
+    await expectVisibleInViewportAndHitOwned(toolbar, viewport)
+    await expectVisibleInViewportAndHitOwned(uploadCard, viewport)
+    await expect(uploadCard).toHaveJSProperty('scrollTop', 0)
+    await expectVisibleInViewportAndHitOwned(sample, viewport)
+    await expectVisibleInViewportAndHitOwned(browse, viewport)
+
+    const [toolbarBox, uploadCardBox] = await Promise.all([
+      toolbar.boundingBox(),
+      uploadCard.boundingBox(),
+    ])
+    if (!toolbarBox || !uploadCardBox) throw new Error('Missing short landing layout geometry')
+    expect(boxesOverlap(toolbarBox, uploadCardBox)).toBe(false)
+
+    await uploadCard.evaluate(element => {
+      element.scrollTop = element.scrollHeight
+    })
+    await expect.poll(() => uploadCard.evaluate(element => element.scrollTop)).toBeGreaterThan(0)
+    await expectVisibleInViewportAndHitOwned(page.getByRole('button', { name: 'Draw a route on the map' }), viewport)
+    await expectVisibleInViewportAndHitOwned(page.getByRole('button', { name: 'Need help finding your file?' }), viewport)
+  })
+
   test('landing keyboard flow prioritizes upload actions over the decorative map', async ({ page }) => {
     await page.keyboard.press('Tab')
     const active = await activeElementState(page)
@@ -498,17 +595,51 @@ test.describe('Travelback App', () => {
     await expect(page.getByText('カメラ', { exact: true })).toBeVisible()
   })
 
-  test('loaded track status follows the current locale without losing the track name', async ({ page }) => {
+  test('loaded track and MapLibre controls follow locale without rebuilding the map', async ({ page }) => {
     await page.getByRole('button', { name: 'Try with a sample trip' }).click()
     await expect(visibleTrackTitle(page, 'Namsan Tower Walk')).toBeVisible({ timeout: 15_000 })
 
     const workspaceStatus = page.getByRole('status')
-    await expect(workspaceStatus).toHaveText('Track loaded: Namsan Tower Walk')
+    const mapCanvas = page.getByTestId('map-container').locator('canvas.maplibregl-canvas')
+    const zoomIn = page.locator('.maplibregl-ctrl-zoom-in')
+    const zoomOut = page.locator('.maplibregl-ctrl-zoom-out')
+    const compass = page.locator('.maplibregl-ctrl-compass')
+    const attribution = page.locator('summary.maplibregl-ctrl-attrib-button')
+    const originalCanvas = await mapCanvas.elementHandle()
+    if (!originalCanvas) throw new Error('Missing loaded map canvas')
 
-    await page.getByTestId('global-toolbar').getByRole('combobox').selectOption('ko')
+    await expect(workspaceStatus).toHaveText('Track loaded: Namsan Tower Walk')
+    await expect(mapCanvas).toHaveAttribute('aria-label', 'Map')
+    await expect(zoomIn).toHaveAttribute('title', 'Zoom in')
+    await expect(zoomOut).toHaveAttribute('aria-label', 'Zoom out')
+    await expect(compass).toHaveAttribute('aria-label', 'Drag to rotate map, click to reset north')
+    await expect(attribution).toHaveAttribute('aria-label', 'Toggle attribution')
+
+    const language = page.getByTestId('global-toolbar').getByRole('combobox')
+    await language.selectOption('ko')
     await expect.poll(() => page.evaluate(() => document.documentElement.lang)).toBe('ko')
     await expect(page.getByText('카메라', { exact: true })).toBeVisible({ timeout: 10_000 })
     await expect(workspaceStatus).toHaveText('트랙이 로드되었습니다: Namsan Tower Walk')
+    await expect(mapCanvas).toHaveAttribute('aria-label', '지도')
+    await expect(zoomIn).toHaveAttribute('title', '확대')
+    await expect(zoomOut).toHaveAttribute('aria-label', '축소')
+    await expect(compass).toHaveAttribute('aria-label', '드래그하여 지도를 회전하고 클릭하여 북쪽으로 초기화')
+    await expect(attribution).toHaveAttribute('aria-label', '지도 출처 정보 전환')
+
+    await language.selectOption('ja')
+    await expect.poll(() => page.evaluate(() => document.documentElement.lang)).toBe('ja')
+    await expect(workspaceStatus).toHaveText('トラックを読み込みました: Namsan Tower Walk')
+    await expect(mapCanvas).toHaveAttribute('aria-label', '地図')
+    await expect(zoomIn).toHaveAttribute('title', '拡大')
+    await expect(zoomOut).toHaveAttribute('aria-label', '縮小')
+    await expect(compass).toHaveAttribute('aria-label', 'ドラッグして地図を回転、クリックして北向きに戻す')
+    await expect(attribution).toHaveAttribute('aria-label', '地図の帰属表示を切り替え')
+    await expect(mapCanvas).toHaveCount(1)
+    await expect(visibleTrackTitle(page, 'Namsan Tower Walk')).toBeVisible()
+    expect(await originalCanvas.evaluate((element) => (
+      element.isConnected
+      && element === document.querySelector('[data-testid="map-container"] canvas.maplibregl-canvas')
+    ))).toBe(true)
   })
 
   test('manufactured Google track names follow locale through trim and export', async ({ page }) => {
@@ -931,26 +1062,84 @@ test.describe('Travelback App', () => {
     await expect(rejectedFileAlert).toHaveCount(0)
   })
 
+  test('failed sample loading restores its pending controls', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 480 })
+    // Initialize at the compact viewport so the geometry baseline is not
+    // captured midway through the card's responsive transition.
+    await page.goto('/')
+    await waitForApp(page)
+    let releaseSample!: () => void
+    const sampleReleased = new Promise<void>((resolve) => { releaseSample = resolve })
+    let requestCount = 0
+
+    await page.route('**/sample-trip.gpx', async (route) => {
+      requestCount++
+      await sampleReleased
+      await route.fulfill({ status: 503, contentType: 'text/plain', body: 'unavailable' })
+    })
+
+    const card = page.getByTestId('landing-upload-card')
+    const sample = page.getByRole('button', { name: 'Try with a sample trip' })
+    const browse = page.getByRole('button', { name: 'Browse files to upload' })
+    const status = page.locator('#fileupload-sample-status')
+    const browseBefore = await browse.boundingBox()
+    if (!browseBefore) throw new Error('Missing Browse geometry before sample loading')
+    await sample.click()
+
+    await expect.poll(() => requestCount).toBe(1)
+    await expect(card).toHaveAttribute('aria-busy', 'false')
+    await expect(sample).toBeDisabled()
+    await expect(sample).toHaveAttribute('aria-busy', 'true')
+    await expect(status).toBeVisible()
+    await expect(status).toHaveText('Loading sample trip...')
+    const browseDuring = await browse.boundingBox()
+    if (!browseDuring) throw new Error('Missing Browse geometry during sample loading')
+    expect(Math.abs(browseDuring.y - browseBefore.y)).toBeLessThan(0.5)
+    expect(Math.abs(browseDuring.height - browseBefore.height)).toBeLessThan(0.5)
+
+    releaseSample()
+    await expect(page.getByText('Could not load sample trip')).toBeVisible()
+    await expect(card).toHaveAttribute('aria-busy', 'false')
+    await expect(sample).toBeEnabled()
+    await expect(sample).toHaveAttribute('aria-busy', 'false')
+    await expect(status).toHaveText('')
+    expect(requestCount).toBe(1)
+  })
+
   test('a delayed sample cannot replace a newer manual journey session', async ({ page }) => {
     let releaseSample!: () => void
     const sampleReleased = new Promise<void>((resolve) => { releaseSample = resolve })
     let markSampleRequested!: () => void
     const sampleRequested = new Promise<void>((resolve) => { markSampleRequested = resolve })
+    let requestCount = 0
 
     await page.route('**/sample-trip.gpx', async (route) => {
+      requestCount++
       markSampleRequested()
       await sampleReleased
       await route.fulfill({ path: GPX_FIXTURE, contentType: 'application/gpx+xml' }).catch(() => undefined)
     })
 
-    await page.getByRole('button', { name: 'Try with a sample trip' }).click({ force: true })
+    const sample = page.getByRole('button', { name: 'Try with a sample trip' })
+    const browse = page.getByRole('button', { name: 'Browse files to upload' })
+    const draw = page.getByRole('button', { name: /draw a route/i })
+    await sample.click()
     await sampleRequested
-    await page.getByRole('button', { name: /draw a route/i }).click({ force: true })
+    await expect(sample).toBeDisabled()
+    await expect(sample).toHaveAttribute('aria-busy', 'true')
+    await expect(page.locator('#fileupload-sample-status')).toHaveText('Loading sample trip...')
+    await expect(browse).toBeEnabled()
+    await expect(draw).toBeEnabled()
+    expect(requestCount).toBe(1)
+
+    await draw.click()
     await expect(page.getByRole('region', { name: 'Create Journey' })).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('#fileupload-sample-status')).toHaveCount(0)
 
     releaseSample()
     await expect(page.getByRole('region', { name: 'Create Journey' })).toBeVisible()
     await expect(visibleTrackTitle(page, 'Test Route Seoul')).toHaveCount(0)
+    expect(requestCount).toBe(1)
   })
 
   test('a newer unsupported drop invalidates a delayed sample', async ({ page }) => {
@@ -969,8 +1158,14 @@ test.describe('Travelback App', () => {
     })
 
     const rejectedFileAlert = page.getByRole('alert').filter({ hasText: 'That file is not a travel route file' })
-    await page.getByRole('button', { name: 'Try with a sample trip' }).click({ force: true })
+    const card = page.getByTestId('landing-upload-card')
+    const sample = page.getByRole('button', { name: 'Try with a sample trip' })
+    const status = page.locator('#fileupload-sample-status')
+    await sample.click()
     await sampleRequested
+    await expect(sample).toBeDisabled()
+    await expect(sample).toHaveAttribute('aria-busy', 'true')
+    await expect(status).toHaveText('Loading sample trip...')
     await page.locator('[role="group"][aria-labelledby="fileupload-title"]').evaluate((dropZone) => {
       const transfer = new DataTransfer()
       transfer.items.add(new File(['not a route'], 'notes.txt', { type: 'text/plain' }))
@@ -981,6 +1176,9 @@ test.describe('Travelback App', () => {
       }))
     })
     await expect(rejectedFileAlert).toBeVisible()
+    await expect(card).toHaveAttribute('aria-busy', 'false')
+    await expect(sample).toBeEnabled()
+    await expect(status).toHaveText('')
 
     releaseSample()
     await sampleFulfilled
@@ -1063,10 +1261,12 @@ test.describe('Travelback App', () => {
 
   test('journey creator exposes 44px actions at supported mobile widths', async ({ page }) => {
     for (const width of [320, 390, 430]) {
-      await page.setViewportSize({ width, height: 844 })
+      const viewport = { width, height: 844 }
+      await page.setViewportSize(viewport)
       const drawRouteBtn = page.getByRole('button', { name: /draw a route/i })
-      await expect(drawRouteBtn).toBeVisible({ timeout: 10_000 })
-      await drawRouteBtn.click({ force: true })
+      await expectVisibleInViewportAndHitOwned(drawRouteBtn, viewport)
+      await drawRouteBtn.click()
+      await expect(page.getByRole('dialog', { name: 'How to Get Your Travel Data' })).toHaveCount(0)
 
       const panel = page.getByRole('region', { name: 'Create Journey' })
       await expect(panel).toBeVisible({ timeout: 10_000 })
@@ -1096,32 +1296,49 @@ test.describe('Travelback App', () => {
     }
   })
 
-  test('journey creator uses an editable route name', async ({ page }) => {
-    const addCoordinates = async (activePanel: Locator) => {
-      const activeSearchInput = activePanel.getByRole('combobox')
-      await expect(activeSearchInput).toBeVisible({ timeout: 15_000 })
+  test('short and landscape Journey Creator flows keep terminal actions usable', async ({ page }) => {
+    for (const viewport of [
+      { width: 320, height: 480 },
+      { width: 844, height: 390 },
+    ]) {
+      await page.setViewportSize(viewport)
+      await page.goto('/')
+      await waitForApp(page)
+      await page.getByRole('button', { name: /draw a route/i }).click({ force: true })
 
-      for (const coordinates of ['37.5665, 126.9780', '37.5765, 126.9880']) {
-        await activeSearchInput.fill(coordinates)
-        await activeSearchInput.press('Enter')
-        const result = activePanel.getByRole('option')
-        await expect(result).toHaveCount(1)
-        await expect(result).toBeVisible()
-        await activeSearchInput.press('ArrowDown')
-        await expect(activeSearchInput).toHaveAttribute('aria-activedescendant', 'journey-search-option-0')
-        await activeSearchInput.press('Enter')
-        await expect(activeSearchInput).toHaveValue('')
-        await expect(result).toHaveCount(0)
-      }
+      const panel = page.getByTestId('journey-creator-panel')
+      await addJourneyCoordinates(panel)
+
+      const cancel = panel.getByRole('button', { name: 'Cancel' })
+      const clear = panel.getByRole('button', { name: 'Clear' })
+      const done = panel.getByRole('button', { name: 'Done' })
+      await expectVisibleInViewportAndHitOwned(cancel, viewport)
+      await expectVisibleInViewportAndHitOwned(clear, viewport)
+      await expectVisibleInViewportAndHitOwned(done, viewport)
+      await done.focus()
+      await expect(done).toBeFocused()
+      await done.click()
+
+      const routeName = `Short Journey ${viewport.width}x${viewport.height}`
+      await panel.getByRole('textbox', { name: 'Route name' }).fill(routeName)
+      const createRoute = panel.getByRole('button', { name: 'Create Route' })
+      await expectVisibleInViewportAndHitOwned(createRoute, viewport)
+      await createRoute.click()
+
+      await expect(visibleTrackTitle(page, `🚶 ${routeName}`)).toBeVisible({ timeout: 15_000 })
+      await expect.poll(() => page.evaluate(() => ({
+        horizontal: document.documentElement.scrollWidth <= window.innerWidth,
+        vertical: document.documentElement.scrollHeight <= window.innerHeight,
+      }))).toEqual({ horizontal: true, vertical: true })
     }
+  })
 
+  test('journey creator uses an editable route name', async ({ page }) => {
     await page.getByRole('button', { name: /draw a route/i }).click({ force: true })
     const initialPanel = page.getByTestId('journey-creator-panel')
     await expect(initialPanel).toBeVisible({ timeout: 15_000 })
-    await expect(initialPanel).toHaveAttribute('data-map-interaction-ready', 'true', { timeout: 30_000 })
     await page.getByTestId('journey-icon-car').click()
-    await page.getByTestId('journey-enable-search').click({ force: true })
-    await addCoordinates(initialPanel)
+    await addJourneyCoordinates(initialPanel)
 
     await initialPanel.getByRole('button', { name: 'Done' }).click()
     const journeyCanvas = page.getByTestId('map-container').locator('canvas.maplibregl-canvas')
@@ -1139,11 +1356,16 @@ test.describe('Travelback App', () => {
     await expect(page.getByTestId('journey-creator-panel')).toHaveCount(0)
 
     await page.getByTestId('track-toolbar').getByRole('button', { name: 'New Route', exact: true }).click()
+    const cancelledPanel = page.getByTestId('journey-creator-panel')
+    await expect(cancelledPanel).toBeVisible({ timeout: 15_000 })
+    await cancelledPanel.getByRole('button', { name: 'Cancel' }).click()
+    await expect(cancelledPanel).toHaveCount(0)
+    await expect(visibleTrackTitle(page, '🚗 Bali 2026')).toBeVisible({ timeout: 15_000 })
+
+    await page.getByTestId('track-toolbar').getByRole('button', { name: 'New Route', exact: true }).click()
     const freshPanel = page.getByTestId('journey-creator-panel')
     await expect(freshPanel).toBeVisible({ timeout: 15_000 })
-    await expect(freshPanel).toHaveAttribute('data-map-interaction-ready', 'true', { timeout: 30_000 })
-    await page.getByTestId('journey-enable-search').click({ force: true })
-    await addCoordinates(freshPanel)
+    await addJourneyCoordinates(freshPanel)
     await freshPanel.getByRole('button', { name: 'Done' }).click()
     await freshPanel.getByRole('textbox', { name: 'Route name' }).fill('   ')
     await freshPanel.getByRole('button', { name: 'Create Route' }).click()
@@ -1275,6 +1497,42 @@ test.describe('Travelback App', () => {
     }, { timeout: 5_000, intervals: [120, 200, 300] }).toBe(true)
   })
 
+  test('long imported titles reserve the measured desktop action width', async ({ page }) => {
+    const longTrackName = 'Seoul to Busan Summer Railway Adventure with Family and Friends'
+    const longTrack = Buffer.from(
+      `<gpx><trk><name>${longTrackName}</name><trkseg>`
+      + '<trkpt lat="37.5665" lon="126.9780"><time>2026-07-23T00:00:00Z</time></trkpt>'
+      + '<trkpt lat="35.1796" lon="129.0756"><time>2026-07-23T01:00:00Z</time></trkpt>'
+      + '</trkseg></trk></gpx>',
+    )
+
+    for (const width of [768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto('/')
+      await waitForApp(page)
+      await page.locator('input[type="file"]').setInputFiles({
+        name: 'long-title.gpx',
+        mimeType: 'application/gpx+xml',
+        buffer: longTrack,
+      })
+
+      const title = page.getByTestId('track-title')
+      const trackToolbar = page.getByTestId('track-toolbar')
+      await expect(title).toBeVisible({ timeout: 15_000 })
+      await expect(title).toContainText(longTrackName)
+      await expect(trackToolbar).toBeVisible({ timeout: 15_000 })
+
+      await expect.poll(async () => {
+        const [titleBox, toolbarBox] = await Promise.all([
+          title.boundingBox(),
+          trackToolbar.boundingBox(),
+        ])
+        if (!titleBox || !toolbarBox) return true
+        return boxesOverlap(titleBox, toolbarBox)
+      }, { timeout: 10_000, intervals: [100, 200, 400] }).toBe(false)
+    }
+  })
+
   test('loaded settings toolbar does not overlap track titles at responsive breakpoints', async ({ page }) => {
     for (const width of [640, 768]) {
       await page.setViewportSize({ width, height: 844 })
@@ -1333,6 +1591,50 @@ test.describe('Travelback App', () => {
     await expect(page.getByTestId('load-new-file-button')).toContainText('New')
   })
 
+  test('short More menus keep terminal settings usable and release focus when hidden', async ({ page }) => {
+    for (const viewport of [
+      { width: 320, height: 480 },
+      { width: 844, height: 390 },
+    ]) {
+      await page.setViewportSize(viewport)
+      await page.goto('/')
+      await waitForApp(page)
+      await uploadGpx(page)
+
+      const toolbar = page.getByTestId('track-toolbar')
+      const moreControls = toolbar.getByRole('button', { name: 'More controls' })
+      const camera = toolbar.getByRole('button', { name: 'Camera' })
+      await moreControls.click()
+
+      const menu = page.getByTestId('track-toolbar-mobile-menu')
+      const language = menu.getByRole('combobox')
+      const theme = menu.getByRole('button', { name: /switch to (dark|light) mode/i })
+      await expectVisibleInViewportAndHitOwned(menu, viewport)
+      await theme.scrollIntoViewIfNeeded()
+      await expect.poll(() => menu.evaluate((element) => ({
+        canScroll: element.scrollHeight > element.clientHeight,
+        didScroll: element.scrollTop > 0,
+      }))).toEqual({ canScroll: true, didScroll: true })
+      await expectVisibleInViewportAndHitOwned(language, viewport)
+      await expectVisibleInViewportAndHitOwned(theme, viewport)
+      const themeLabel = await theme.getAttribute('aria-label')
+      if (!themeLabel) throw new Error('Missing theme toggle label')
+      await theme.click()
+      await expect(theme).not.toHaveAttribute('aria-label', themeLabel)
+      await theme.focus()
+      await expect(theme).toBeFocused()
+
+      const hiddenViewport = viewport.width < 640
+        ? { width: 640, height: viewport.height }
+        : { width: viewport.width, height: 700 }
+      await page.setViewportSize(hiddenViewport)
+
+      await expect(menu).toHaveCount(0)
+      await expect(moreControls).toBeHidden()
+      await expect(camera).toBeFocused()
+    }
+  })
+
   test('mobile playback controls keep stats on a separate row', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 })
     await page.goto('/')
@@ -1363,9 +1665,11 @@ test.describe('Travelback App', () => {
     }, { timeout: 5_000, intervals: [120, 200, 300] }).toBeFalsy()
   })
 
-  test('loaded map attribution remains unobscured, hittable, and keyboard operable', async ({ page }) => {
+  test('loaded map attribution and navigation remain visible and pointer-owned', async ({ page }) => {
     for (const viewport of [
-      { width: 390, height: 844 },
+      { width: 320, height: 480 },
+      { width: 320, height: 568 },
+      { width: 844, height: 390 },
       { width: 1440, height: 1000 },
     ]) {
       await page.setViewportSize(viewport)
@@ -1374,17 +1678,57 @@ test.describe('Travelback App', () => {
       await uploadGpx(page)
 
       const attribution = page.locator('.map-has-track-controls .maplibregl-ctrl-attrib')
+      const navigation = page.locator('.map-has-track-controls .maplibregl-ctrl-top-left .maplibregl-ctrl-group').first()
+      const navigationButtons = navigation.getByRole('button')
+      const bottomStack = page.getByTestId('track-bottom-stack')
       const timeline = page.getByTestId('timeline-selector')
       const elevation = page.getByRole('slider', { name: 'Elevation profile' })
       const playbackStats = page.getByTestId('playback-stats')
       const controlsPanel = page.getByTestId('controls-primary-row')
         .locator('xpath=ancestor::div[contains(concat(" ", normalize-space(@class), " "), " gc ")][1]')
 
-      await expect(attribution).toBeVisible({ timeout: 15_000 })
+      await expectVisibleInViewportAndHitOwned(attribution, viewport)
+      await expect(navigationButtons).toHaveCount(3)
+      for (let index = 0; index < 3; index++) {
+        const navigationButton = navigationButtons.nth(index)
+        await expectVisibleInViewportAndHitOwned(navigationButton, viewport)
+        const buttonBox = await navigationButton.boundingBox()
+        if (!buttonBox) throw new Error(`Missing navigation button geometry at ${viewport.width}px`)
+        expect(buttonBox.width).toBeGreaterThanOrEqual(44)
+        expect(buttonBox.height).toBeGreaterThanOrEqual(44)
+      }
+      await expect(bottomStack).toBeVisible()
       await expect(timeline).toBeVisible()
       await expect(elevation).toBeVisible()
       await expect(playbackStats).toBeVisible()
       await expect(controlsPanel).toBeVisible()
+
+      const [navigationBox, bottomStackBox] = await Promise.all([
+        navigation.boundingBox(),
+        bottomStack.boundingBox(),
+      ])
+      if (!navigationBox || !bottomStackBox) {
+        throw new Error(`Missing navigation/bottom-stack geometry at ${viewport.width}x${viewport.height}`)
+      }
+      expect(boxesOverlap(navigationBox, bottomStackBox)).toBe(false)
+
+      if (viewport.width < 768) {
+        const mobileTitle = page.getByTestId('track-title-mobile')
+        await expect(mobileTitle).toBeVisible()
+        const titleBox = await mobileTitle.boundingBox()
+        if (!titleBox) throw new Error(`Missing mobile title geometry at ${viewport.width}x${viewport.height}`)
+        expect(boxesOverlap(navigationBox, titleBox)).toBe(false)
+
+        const horizontalGap = Math.max(
+          titleBox.x - (navigationBox.x + navigationBox.width),
+          navigationBox.x - (titleBox.x + titleBox.width),
+        )
+        const verticalGap = Math.max(
+          titleBox.y - (navigationBox.y + navigationBox.height),
+          navigationBox.y - (titleBox.y + titleBox.height),
+        )
+        expect(Math.max(horizontalGap, verticalGap)).toBeGreaterThanOrEqual(4)
+      }
 
       await expect.poll(async () => {
         const [attributionBox, ...protectedBoxes] = await Promise.all([
@@ -1397,16 +1741,6 @@ test.describe('Travelback App', () => {
         if (!attributionBox || protectedBoxes.some(box => !box)) return true
         return protectedBoxes.some(box => boxesOverlap(attributionBox, box!))
       }, { timeout: 10_000, intervals: [100, 200, 400] }).toBe(false)
-
-      const attributionBox = await attribution.boundingBox()
-      if (!attributionBox) throw new Error(`Missing attribution geometry at ${viewport.width}px`)
-      const attributionOwnsCenterHit = await page.evaluate(({ x, y }) => {
-        return Boolean(document.elementFromPoint(x, y)?.closest('.maplibregl-ctrl-attrib'))
-      }, {
-        x: attributionBox.x + attributionBox.width / 2,
-        y: attributionBox.y + attributionBox.height / 2,
-      })
-      expect(attributionOwnsCenterHit).toBe(true)
 
       const toggle = attribution.locator('summary.maplibregl-ctrl-attrib-button')
       const attributionContent = attribution.locator('.maplibregl-ctrl-attrib-inner')
@@ -1877,11 +2211,18 @@ test.describe('Travelback App', () => {
     const cameraButton = page.getByTestId('track-toolbar').getByRole('button', { name: 'Camera' })
     const sceneEditor = page.getByTestId('scene-editor-panel')
 
+    await expect(cameraButton).toHaveAttribute('aria-expanded', 'false')
+    await expect(cameraButton).toHaveAttribute('aria-controls', 'scene-editor-panel')
+    await expect(cameraButton).toHaveAttribute('title', 'Open camera editor')
     await cameraButton.click({ force: true })
     await expect(sceneEditor).toBeVisible({ timeout: 10_000 })
+    await expect(sceneEditor).toHaveAttribute('id', 'scene-editor-panel')
+    await expect(cameraButton).toHaveAttribute('aria-expanded', 'true')
+    await expect(cameraButton).toHaveAttribute('title', 'Close panel')
     await cameraButton.focus()
     await page.keyboard.press('Escape')
     await expect(sceneEditor).toBeHidden()
+    await expect(cameraButton).toHaveAttribute('aria-expanded', 'false')
     await expect(cameraButton).toBeFocused()
 
     await cameraButton.click({ force: true })
@@ -2023,30 +2364,133 @@ test.describe('Travelback App', () => {
     })
   })
 
-  test('starting a new route clears prior trip map artifacts', async ({ page }) => {
+  test('New Route preserves an imported session until a replacement is confirmed', async ({ page }) => {
     await uploadGpx(page)
+    await setPlaybackProgress(page, 0.42)
+
+    const cameraButton = page.getByTestId('track-toolbar').getByRole('button', { name: 'Camera', exact: true })
+    await cameraButton.click({ force: true })
+    const sceneEditor = page.getByTestId('scene-editor-panel')
+    await sceneEditor.getByRole('button', { name: '+ Add' }).click({ force: true })
+    await expect(sceneEditor.getByRole('combobox', { name: 'Camera mode for scene 1: Scene 1' })).toBeVisible()
+    await sceneEditor.getByRole('button', { name: 'Close panel' }).click()
     await page.waitForTimeout(750)
 
+    const expectedFollowControlName = IS_STATIC_E2E
+      ? 'Disable camera tracking'
+      : 'Enable camera tracking'
+    let manualPose: NonNullable<DebugMapSnapshot> | null = null
     if (IS_STATIC_E2E) {
       await expectProductionDebugApiAbsent(page)
       await expectPublicMapReady(page)
     } else {
-      await expect.poll(async () => page.evaluate(() => {
-        type DebugWindow = Window & {
-          __travelbackDebug?: {
-            getMapState: () => {
-              hasRouteSource: boolean
-              hasTrailSource: boolean
-              hasRouteLayer: boolean
-              hasTrailLayer: boolean
-              hasMarker: boolean
-            } | null
-          }
-        }
+      await expect.poll(() => readDebugMapLayerState(page), {
+        timeout: 10_000,
+        intervals: [150, 300, 500],
+      }).toMatchObject({
+        hasRouteSource: true,
+        hasTrailSource: true,
+        hasRouteLayer: true,
+        hasTrailLayer: true,
+        hasMarker: true,
+      })
 
-        const debugWindow = window as DebugWindow
-        return debugWindow.__travelbackDebug?.getMapState() ?? null
-      }), { timeout: 10_000, intervals: [150, 300, 500] }).toMatchObject({
+      const fittedPose = await waitForDebugPose(page)
+      await page.getByRole('button', { name: 'Disable camera tracking' }).click()
+      await expect(page.getByRole('button', { name: 'Enable camera tracking' })).toBeVisible()
+
+      const mapCanvas = page.getByTestId('map-container').locator('canvas.maplibregl-canvas')
+      await mapCanvas.focus()
+      for (const key of ['ArrowRight', 'Equal', 'Shift+ArrowRight', 'Shift+ArrowUp']) {
+        await page.keyboard.press(key)
+        await page.waitForTimeout(350)
+      }
+
+      await expect.poll(async () => {
+        const currentPose = await readDebugMapSnapshot(page)
+        return Boolean(
+          currentPose
+          && coordinateDistanceMeters(currentPose.camera.center, fittedPose.camera.center) > 100
+          && Math.abs(currentPose.camera.zoom - fittedPose.camera.zoom) > 0.5
+          && Math.abs(currentPose.camera.pitch - fittedPose.camera.pitch) > 5
+          && shortestAngleDelta(currentPose.camera.bearing, fittedPose.camera.bearing) > 10,
+        )
+      }, { timeout: 10_000, intervals: [100, 200, 400] }).toBe(true)
+
+      manualPose = await readDebugMapSnapshot(page)
+      if (!manualPose) throw new Error('Missing manual Follow-off pose before New Route')
+    }
+
+    await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+    await expect(page.getByRole('button', { name: expectedFollowControlName })).toBeVisible()
+
+    const newRouteBtn = page.getByText('New Route', { exact: true })
+    await expect(newRouteBtn).toBeVisible({ timeout: 10_000 })
+    await newRouteBtn.click({ force: true })
+    const provisionalJourney = page.getByTestId('journey-creator-panel')
+    await expect(provisionalJourney).toBeVisible({ timeout: 10_000 })
+    await expect(visibleTrackTitle(page, 'Test Route Seoul')).toBeHidden()
+
+    if (IS_STATIC_E2E) {
+      await expectProductionDebugApiAbsent(page)
+      await expect(page.getByTestId('map-error')).toHaveCount(0)
+    } else {
+      await expect.poll(() => readDebugMapLayerState(page), {
+        timeout: 10_000,
+        intervals: [150, 300, 500],
+      }).toMatchObject({
+        hasRouteSource: false,
+        hasTrailSource: false,
+        hasRouteLayer: false,
+        hasTrailLayer: false,
+        hasMarker: false,
+      })
+    }
+
+    const cancelJourneyButton = provisionalJourney.getByRole('button', { name: 'Cancel' })
+    await expect(cancelJourneyButton).toBeFocused()
+
+    const appRoot = page.locator('main#app')
+    await appRoot.evaluate((element) => {
+      element.setAttribute('tabindex', '-1')
+      ;(element as HTMLElement).focus()
+    })
+    await expect(appRoot).toBeFocused()
+
+    const exportDialog = page.getByRole('dialog', { name: 'Export Video' })
+    for (const key of ['ArrowRight', 'F', 'Space', 'E']) {
+      await page.keyboard.press(key)
+      await expect(provisionalJourney).toBeVisible()
+      await expect(exportDialog).toHaveCount(0)
+    }
+
+    await cancelJourneyButton.click()
+    await expect(provisionalJourney).toHaveCount(0)
+    await expect(visibleTrackTitle(page, 'Test Route Seoul')).toBeVisible({ timeout: 15_000 })
+    const playbackProgress = page.getByLabel('Playback progress')
+    await expect(playbackProgress).toHaveValue('0.42')
+    await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+    await expect(page.getByRole('button', { name: expectedFollowControlName })).toBeVisible()
+    if (!IS_STATIC_E2E && manualPose) {
+      const restoredPose = await waitForDebugPose(page)
+      expectPoseToMatch(restoredPose, manualPose)
+    }
+
+    await appRoot.focus()
+    await page.keyboard.press('ArrowRight')
+    await expect(playbackProgress).toHaveValue('0.44')
+
+    await cameraButton.click({ force: true })
+    await expect(sceneEditor.getByRole('combobox', { name: 'Camera mode for scene 1: Scene 1' })).toBeVisible()
+    await sceneEditor.getByRole('button', { name: 'Close panel' }).click()
+
+    if (IS_STATIC_E2E) {
+      await expectPublicMapReady(page)
+    } else {
+      await expect.poll(() => readDebugMapLayerState(page), {
+        timeout: 10_000,
+        intervals: [150, 300, 500],
+      }).toMatchObject({
         hasRouteSource: true,
         hasTrailSource: true,
         hasRouteLayer: true,
@@ -2055,40 +2499,21 @@ test.describe('Travelback App', () => {
       })
     }
 
-    const newRouteBtn = page.getByText('New Route', { exact: true })
-    await expect(newRouteBtn).toBeVisible({ timeout: 10_000 })
     await newRouteBtn.click({ force: true })
-    await expect(page.getByTestId('journey-creator-panel')).toBeVisible({ timeout: 10_000 })
+    const replacementJourney = page.getByTestId('journey-creator-panel')
+    await addJourneyCoordinates(replacementJourney)
+    await replacementJourney.getByRole('button', { name: 'Done' }).click()
+    await replacementJourney.getByRole('textbox', { name: 'Route name' }).fill('Replacement Journey')
+    await replacementJourney.getByRole('button', { name: 'Create Route' }).click()
 
-    if (IS_STATIC_E2E) {
-      await expectProductionDebugApiAbsent(page)
-      await expect(visibleTrackTitle(page, 'Test Route Seoul')).toBeHidden()
-      await expect(page.getByTestId('map-error')).toHaveCount(0)
-      return
-    }
+    await expect(visibleTrackTitle(page, '🚶 Replacement Journey')).toBeVisible({ timeout: 15_000 })
+    await expect(visibleTrackTitle(page, 'Test Route Seoul')).toHaveCount(0)
+    await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1)
+    await expect(page.getByLabel('Playback progress')).toHaveValue('0')
 
-    await expect.poll(async () => page.evaluate(() => {
-      type DebugWindow = Window & {
-        __travelbackDebug?: {
-          getMapState: () => {
-            hasRouteSource: boolean
-            hasTrailSource: boolean
-            hasRouteLayer: boolean
-            hasTrailLayer: boolean
-            hasMarker: boolean
-          } | null
-        }
-      }
-
-      const debugWindow = window as DebugWindow
-      return debugWindow.__travelbackDebug?.getMapState() ?? null
-    }), { timeout: 10_000, intervals: [150, 300, 500] }).toMatchObject({
-      hasRouteSource: false,
-      hasTrailSource: false,
-      hasRouteLayer: false,
-      hasTrailLayer: false,
-      hasMarker: false,
-    })
+    await page.getByTestId('track-toolbar').getByRole('button', { name: 'Camera', exact: true }).click({ force: true })
+    await expect(page.getByText('No scenes yet')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByTestId('scene-editor-panel').getByRole('combobox', { name: /Camera mode for scene/ })).toHaveCount(0)
   })
 
   test('segmented tracks do not count the gap in playback stats', async ({ page }) => {
@@ -2172,6 +2597,184 @@ test.describe('Travelback App', () => {
     expectStableCameraMotion(samples)
   })
 
+  test('paused Orbit camera refreshes on duration changes without moving a Follow-off manual camera', async ({ page }) => {
+    await uploadGpx(page)
+
+    if (IS_STATIC_E2E) {
+      await expectPublicMapReady(page)
+    } else {
+      await waitForDebugPose(page)
+    }
+
+    const cameraButton = page.getByText('Camera', { exact: true })
+    await cameraButton.click({ force: true })
+    const sceneEditor = page.getByTestId('scene-editor-panel')
+    await expect(sceneEditor).toBeVisible({ timeout: 10_000 })
+    await sceneEditor.getByRole('button', { name: 'Cinematic' }).click({ force: true })
+    await expect(sceneEditor.getByRole('combobox', {
+      name: /^Camera mode for scene 4:/,
+    })).toHaveValue('orbit')
+    await sceneEditor.getByRole('button', { name: 'Close panel' }).click()
+
+    await startPlayback(page)
+    const pauseButton = page.getByRole('button', { name: 'Pause' })
+    await pauseButton.focus()
+    await page.keyboard.press('Enter')
+    await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+    await setPlaybackProgress(page, 0.55)
+
+    const animationDuration = page.getByLabel('Animation duration')
+    await expect(animationDuration).toHaveValue('30')
+
+    const waitForStableDebugCamera = async () => {
+      let previousCamera: DebugCameraState | null = null
+      let stableSamples = 0
+      await expect.poll(async () => {
+        const snapshot = await readDebugMapSnapshot(page)
+        if (!snapshot) return false
+        const camera = snapshot.camera
+        if (
+          previousCamera
+          && coordinateDistanceMeters(camera.center, previousCamera.center) < 0.1
+          && Math.abs(camera.zoom - previousCamera.zoom) < 0.001
+          && Math.abs(camera.pitch - previousCamera.pitch) < 0.01
+          && shortestAngleDelta(camera.bearing, previousCamera.bearing) < 0.01
+        ) {
+          stableSamples += 1
+        } else {
+          stableSamples = 0
+        }
+        previousCamera = camera
+        return stableSamples >= 2
+      }, { timeout: 10_000, intervals: [100, 150, 200] }).toBe(true)
+
+      const snapshot = await readDebugMapSnapshot(page)
+      if (!snapshot) throw new Error('Missing stable paused Orbit camera')
+      return snapshot.camera
+    }
+
+    let followedCamera: DebugCameraState | null = null
+    if (!IS_STATIC_E2E) {
+      followedCamera = await waitForStableDebugCamera()
+    }
+
+    await animationDuration.selectOption('15')
+    await expect(animationDuration).toHaveValue('15')
+
+    if (!IS_STATIC_E2E && followedCamera) {
+      const followedBearing = followedCamera.bearing
+      await expect.poll(async () => {
+        const snapshot = await readDebugMapSnapshot(page)
+        return snapshot
+          ? shortestAngleDelta(followedBearing, snapshot.camera.bearing)
+          : 0
+      }, { timeout: 10_000, intervals: [100, 150, 250] }).toBeGreaterThan(20)
+
+      const resumedBearings = await page.evaluate(async () => {
+        type DebugWindow = Window & {
+          __travelbackDebug?: {
+            getCamera: () => { bearing: number } | null
+          }
+        }
+
+        const debugWindow = window as DebugWindow
+        const playButton = document.querySelector<HTMLButtonElement>('button[aria-label="Play"]')
+        if (!debugWindow.__travelbackDebug || !playButton) {
+          throw new Error('Missing playback camera debug controls')
+        }
+
+        const bearings: number[] = []
+        const initialBearing = debugWindow.__travelbackDebug.getCamera()?.bearing
+        if (initialBearing == null) throw new Error('Missing paused camera bearing')
+        bearings.push(initialBearing)
+        playButton.click()
+
+        await new Promise<void>((resolve, reject) => {
+          let framesObserved = 0
+          const sampleFrame = () => {
+            const bearing = debugWindow.__travelbackDebug?.getCamera()?.bearing
+            if (bearing != null) {
+              const signedStep = ((bearing - initialBearing + 540) % 360) - 180
+              if (Math.abs(signedStep) > 0.05) {
+                bearings.push(bearing)
+                resolve()
+                return
+              }
+            }
+            framesObserved += 1
+            if (framesObserved === 30) {
+              reject(new Error('Camera did not publish after playback resumed'))
+              return
+            }
+            requestAnimationFrame(sampleFrame)
+          }
+          requestAnimationFrame(sampleFrame)
+        })
+
+        if (bearings.length !== 2) {
+          throw new Error(`Expected first resumed camera publish, received ${bearings.length}`)
+        }
+
+        return bearings
+      })
+
+      const signedBearingStep = (
+        (resumedBearings[1] - resumedBearings[0] + 540) % 360
+      ) - 180
+      expect(resumedBearings).toHaveLength(2)
+      expect(
+        signedBearingStep,
+        `Unexpected first resume bearings: ${JSON.stringify(resumedBearings)}`,
+      ).toBeGreaterThan(-5)
+
+      const resumedPauseButton = page.getByRole('button', { name: 'Pause' })
+      await resumedPauseButton.focus()
+      await page.keyboard.press('Enter')
+      await expect(page.getByRole('button', { name: 'Play' })).toBeVisible()
+    }
+
+    const disableCameraTracking = page.getByRole('button', { name: 'Disable camera tracking' })
+    await disableCameraTracking.focus()
+    await page.keyboard.press('Enter')
+    await expect(page.getByRole('button', { name: 'Enable camera tracking' })).toBeVisible()
+
+    let manualCamera: DebugCameraState | null = null
+    if (!IS_STATIC_E2E) {
+      const followedAfterDurationChange = await waitForStableDebugCamera()
+      const mapCanvas = page.getByTestId('map-container').locator('canvas.maplibregl-canvas')
+      await mapCanvas.focus()
+      for (const key of ['ArrowRight', 'Equal', 'Shift+ArrowRight', 'Shift+ArrowUp']) {
+        await page.keyboard.press(key)
+        await page.waitForTimeout(350)
+      }
+
+      await expect.poll(async () => {
+        const snapshot = await readDebugMapSnapshot(page)
+        return Boolean(
+          snapshot
+          && coordinateDistanceMeters(snapshot.camera.center, followedAfterDurationChange.center) > 100
+          && Math.abs(snapshot.camera.zoom - followedAfterDurationChange.zoom) > 0.5
+          && shortestAngleDelta(snapshot.camera.bearing, followedAfterDurationChange.bearing) > 10,
+        )
+      }, { timeout: 10_000, intervals: [100, 200, 400] }).toBe(true)
+
+      manualCamera = await waitForStableDebugCamera()
+    }
+
+    await animationDuration.selectOption('120')
+    await expect(animationDuration).toHaveValue('120')
+
+    if (IS_STATIC_E2E) {
+      await expectPublicMapReady(page)
+    } else if (manualCamera) {
+      const cameraAfterDurationChange = await waitForStableDebugCamera()
+      expect(coordinateDistanceMeters(cameraAfterDurationChange.center, manualCamera.center)).toBeLessThan(2)
+      expect(Math.abs(cameraAfterDurationChange.zoom - manualCamera.zoom)).toBeLessThan(0.02)
+      expect(Math.abs(cameraAfterDurationChange.pitch - manualCamera.pitch)).toBeLessThan(0.1)
+      expect(shortestAngleDelta(cameraAfterDurationChange.bearing, manualCamera.bearing)).toBeLessThan(0.2)
+    }
+  })
+
   test('scene overview camera frames antimeridian tracks without zooming to the world', async ({ page }) => {
     await uploadCustomFile(page, ANTIMERIDIAN_GPX_FIXTURE)
     await expect(visibleTrackTitle(page, 'Antimeridian Hop')).toBeVisible({ timeout: 15_000 })
@@ -2251,9 +2854,9 @@ test.describe('Travelback App', () => {
     const sceneNameInput = page.getByRole('textbox')
     await expect(sceneNameInput).toHaveValue('Scene 1', { timeout: 5_000 })
 
-    // Camera mode selector should be visible with Flyover selected
-    // The scene editor panel uses .space-y-2 for scene items
-    const modeCombobox = page.locator('.space-y-2 select').first()
+    // Camera mode selector should be discoverable by its scene-specific name.
+    const modeCombobox = page.getByTestId('scene-editor-panel')
+      .getByRole('combobox', { name: 'Camera mode for scene 1: Scene 1' })
     await expect(modeCombobox).toBeVisible()
     await expect(modeCombobox).toHaveValue('flyover')
 
@@ -2269,6 +2872,23 @@ test.describe('Travelback App', () => {
     const panel = page.getByTestId('scene-editor-panel')
     await panel.getByRole('button', { name: 'Cinematic' }).click()
     await expect(panel.locator('select')).toHaveCount(6)
+
+    const sceneNames = await panel.getByRole('textbox').evaluateAll(elements => (
+      elements.map(element => (element as HTMLInputElement).value)
+    ))
+    expect(sceneNames).toHaveLength(6)
+    const namedCameraModes = panel.getByRole('combobox', { name: /^Camera mode for scene \d+: / })
+    await expect(namedCameraModes).toHaveCount(6)
+    for (const [index, sceneName] of sceneNames.entries()) {
+      await expect(panel.getByRole('combobox', {
+        name: `Camera mode for scene ${index + 1}: ${sceneName}`,
+        exact: true,
+      })).toHaveCount(1)
+    }
+    const cameraModeNames = await namedCameraModes.evaluateAll(elements => (
+      elements.map(element => element.getAttribute('aria-label'))
+    ))
+    expect(new Set(cameraModeNames).size).toBe(6)
 
     const expectSelectsContained = async () => {
       const overflow = await panel.evaluate((panelElement) => {
@@ -2768,6 +3388,34 @@ test.describe('Travelback App', () => {
     await expect(page.getByText('Start Export')).toBeVisible()
   })
 
+  test('export duration preserves sequential typing and validates an empty draft', async ({ page }) => {
+    await uploadGpx(page)
+    await page.getByText('Export', { exact: true }).click({ force: true })
+
+    const exportPanel = page.getByRole('dialog', { name: 'Export Video' })
+    const durationInput = exportPanel.getByRole('spinbutton', { name: 'Duration' })
+
+    await expect(exportPanel.getByRole('button', { name: 'Close panel' })).toBeFocused()
+    await durationInput.focus()
+    await durationInput.selectText()
+    await durationInput.pressSequentially('15', { delay: 75 })
+    await expect(durationInput).toHaveValue('15')
+
+    await durationInput.selectText()
+    await page.keyboard.press('Backspace')
+    await expect(durationInput).toHaveValue('')
+    await page.keyboard.press('Tab')
+    await expect(exportPanel.getByRole('alert')).toContainText('Enter a duration from 5 to 180 seconds.')
+    await expect(durationInput).toHaveAttribute('aria-invalid', 'true')
+
+    await durationInput.focus()
+    await page.keyboard.type('15', { delay: 75 })
+    await page.keyboard.press('Enter')
+    await expect(durationInput).toHaveValue('15')
+    await expect(durationInput).toHaveAttribute('aria-invalid', 'false')
+    await expect(exportPanel.getByText('Enter a duration from 5 to 180 seconds.')).toHaveCount(0)
+  })
+
   test('export panel defaults to vertical short-form output', async ({ page }) => {
     await uploadGpx(page)
     await page.getByText('Export', { exact: true }).click({ force: true })
@@ -2791,7 +3439,7 @@ test.describe('Travelback App', () => {
     await expect(exportPanel.locator('p').filter({ hasText: '1080' })).toBeVisible()
   })
 
-  test('export panel can complete the local export path', async ({ page }) => {
+  test('Export Again keeps the completed export dialog open and restores usable settings', async ({ page }) => {
     await page.evaluate(() => {
       window.localStorage.setItem('travelback-export-test-stub', '1')
       const testWindow = window as Window & { releaseExportPicker?: () => void }
@@ -2830,6 +3478,18 @@ test.describe('Travelback App', () => {
     await expect(successHeading).toBeVisible({ timeout: 15_000 })
     await expect(successHeading).toBeFocused()
     await expect(exportPanel.getByRole('link', { name: /Download MP4/i })).toHaveAttribute('download', /Travelback.*\.mp4/)
+
+    await exportPanel.getByRole('button', { name: 'Export Again' }).click()
+    const idleHeading = exportPanel.getByRole('heading', { name: 'Export Video' })
+    await expect(exportPanel).toBeVisible()
+    await expect(exportPanel.getByRole('button', { name: 'Start Export' })).toBeVisible()
+    await expect(idleHeading).toBeFocused()
+
+    const resolution = exportPanel.getByRole('combobox', { name: 'Resolution' })
+    await resolution.selectOption('2')
+    await expect(resolution).toHaveValue('2')
+    await page.keyboard.press('Tab')
+    await expect.poll(() => activeElementState(page)).toMatchObject({ insideDialog: true })
   })
 
   test('cancelled export keeps focus in the idle panel and restores its opener', async ({ page }) => {
@@ -2873,6 +3533,116 @@ test.describe('Travelback App', () => {
     await exportPanel.getByRole('button', { name: 'Close panel' }).click()
     await expect(exportPanel).toBeHidden()
     await expect(exportOpener).toBeFocused()
+  })
+
+  test('a rendered export frame restores the Follow-off camera and pose after cancellation', async ({ page }) => {
+    test.skip(IS_STATIC_E2E, 'The production static build intentionally omits the camera debug API')
+
+    await page.evaluate(() => {
+      const testWindow = window as Window & {
+        exportPickerStarted?: boolean
+        rejectExportPicker?: () => void
+      }
+      window.localStorage.setItem('travelback-export-test-stub', '1')
+      window.localStorage.setItem('travelback-export-frame-test', '1')
+      Object.defineProperty(window, 'showSaveFilePicker', {
+        configurable: true,
+        value: () => {
+          testWindow.exportPickerStarted = true
+          return new Promise((_resolve, reject) => {
+            testWindow.rejectExportPicker = () => reject(new DOMException('Save cancelled', 'AbortError'))
+          })
+        },
+      })
+    })
+    await uploadGpx(page)
+    await setPlaybackProgress(page, 0.42)
+
+    const fittedPose = await waitForDebugPose(page)
+    await page.getByRole('button', { name: 'Disable camera tracking' }).click()
+    await expect(page.getByRole('button', { name: 'Enable camera tracking' })).toBeVisible()
+
+    const mapCanvas = page.getByTestId('map-container').locator('canvas.maplibregl-canvas')
+    await mapCanvas.focus()
+    for (const key of ['ArrowRight', 'Equal', 'Shift+ArrowRight', 'Shift+ArrowUp']) {
+      await page.keyboard.press(key)
+      await page.waitForTimeout(250)
+    }
+    await expect.poll(async () => {
+      const pose = await readDebugMapSnapshot(page)
+      return Boolean(
+        pose
+        && coordinateDistanceMeters(pose.camera.center, fittedPose.camera.center) > 100
+        && Math.abs(pose.camera.zoom - fittedPose.camera.zoom) > 0.5
+        && Math.abs(pose.camera.pitch - fittedPose.camera.pitch) > 5
+        && shortestAngleDelta(pose.camera.bearing, fittedPose.camera.bearing) > 10,
+      )
+    }, { timeout: 10_000, intervals: [100, 200, 400] }).toBe(true)
+
+    let previousCamera: NonNullable<DebugMapSnapshot>['camera'] | null = null
+    let stableCameraSamples = 0
+    await expect.poll(async () => {
+      const pose = await readDebugMapSnapshot(page)
+      if (!pose) return false
+      const camera = pose.camera
+      if (
+        previousCamera
+        && coordinateDistanceMeters(camera.center, previousCamera.center) < 0.1
+        && Math.abs(camera.zoom - previousCamera.zoom) < 0.001
+        && Math.abs(camera.pitch - previousCamera.pitch) < 0.01
+        && shortestAngleDelta(camera.bearing, previousCamera.bearing) < 0.01
+      ) {
+        stableCameraSamples += 1
+      } else {
+        stableCameraSamples = 0
+      }
+      previousCamera = camera
+      return stableCameraSamples >= 2
+    }, { timeout: 10_000, intervals: [100, 150, 200] }).toBe(true)
+
+    const manualPose = await readDebugMapSnapshot(page)
+    if (!manualPose) throw new Error('Missing manual Follow-off pose before export')
+
+    await page.getByRole('button', { name: 'Export', exact: true }).click()
+    const exportPanel = page.getByRole('dialog', { name: 'Export Video' })
+    await exportPanel.getByRole('button', { name: 'Start Export' }).click()
+    await page.waitForFunction(() => (
+      (window as Window & { exportPickerStarted?: boolean }).exportPickerStarted === true
+    ))
+
+    const renderedPose = await readDebugMapSnapshot(page)
+    if (!renderedPose) throw new Error('Missing pose after the test export frame')
+    expect(coordinateDistanceMeters(
+      renderedPose.htmlMarkerPosition,
+      manualPose.htmlMarkerPosition,
+    )).toBeGreaterThan(1)
+    expect(
+      coordinateDistanceMeters(renderedPose.camera.center, manualPose.camera.center) > 100
+      || Math.abs(renderedPose.camera.zoom - manualPose.camera.zoom) > 0.5
+      || shortestAngleDelta(renderedPose.camera.bearing, manualPose.camera.bearing) > 10,
+    ).toBe(true)
+
+    await exportPanel.getByRole('button', { name: 'Cancel export' }).click()
+    await page.evaluate(() => {
+      (window as Window & { rejectExportPicker?: () => void }).rejectExportPicker?.()
+    })
+    await expect(exportPanel.getByRole('button', { name: 'Start Export' })).toBeVisible({ timeout: 15_000 })
+
+    await expect.poll(async () => {
+      const pose = await readDebugMapSnapshot(page)
+      if (!pose) return false
+      return coordinateDistanceMeters(pose.camera.center, manualPose.camera.center) < 2
+        && Math.abs(pose.camera.zoom - manualPose.camera.zoom) < 0.02
+        && Math.abs(pose.camera.pitch - manualPose.camera.pitch) < 0.1
+        && shortestAngleDelta(pose.camera.bearing, manualPose.camera.bearing) < 0.2
+        && coordinateDistanceMeters(pose.htmlMarkerPosition, manualPose.htmlMarkerPosition) < 1
+        && coordinateDistanceMeters(pose.geoJsonMarkerPosition, manualPose.geoJsonMarkerPosition) < 1
+        && coordinateDistanceMeters(pose.trailHeadPosition, manualPose.trailHeadPosition) < 1
+    }, { timeout: 15_000, intervals: [100, 200, 400] }).toBe(true)
+
+    const restoredPose = await readDebugMapSnapshot(page)
+    if (!restoredPose) throw new Error('Missing restored Follow-off pose after export cancellation')
+    expectPoseToMatch(restoredPose, manualPose)
   })
 
   test('picker cancellation explains that the ready video is not saved yet', async ({ page }) => {
@@ -3006,6 +3776,90 @@ test.describe('Travelback App', () => {
     })).toBe(1)
     const downloadLink = exportPanel.getByRole('link', { name: /Download MP4/i })
     await expect(downloadLink).toHaveAttribute('download', /Travelback.*\.mp4/)
+    const previewVideo = exportPanel.locator('video')
+    await expect(previewVideo).toBeVisible()
+    const [previewSource, downloadTarget] = await Promise.all([
+      previewVideo.getAttribute('src'),
+      downloadLink.getAttribute('href'),
+    ])
+    expect(previewSource).toMatch(/^blob:/)
+    expect(previewSource).toBe(downloadTarget)
+
+    const decodedVideo = await previewVideo.evaluate(async (video: HTMLVideoElement) => {
+      const waitForVideoEvent = (eventName: 'loadedmetadata' | 'seeked') => new Promise<void>((resolve, reject) => {
+        const timeout = window.setTimeout(() => {
+          cleanup()
+          reject(new Error(`Timed out waiting for video ${eventName}`))
+        }, 10_000)
+        const cleanup = () => {
+          window.clearTimeout(timeout)
+          video.removeEventListener(eventName, handleEvent)
+          video.removeEventListener('error', handleError)
+        }
+        const handleEvent = () => {
+          cleanup()
+          resolve()
+        }
+        const handleError = () => {
+          cleanup()
+          reject(new Error(video.error?.message ?? 'The exported video could not be decoded'))
+        }
+        video.addEventListener(eventName, handleEvent, { once: true })
+        video.addEventListener('error', handleError, { once: true })
+      })
+
+      if (video.readyState < HTMLMediaElement.HAVE_METADATA) {
+        await waitForVideoEvent('loadedmetadata')
+      }
+      video.muted = true
+
+      const decodeAt = async (time: number) => {
+        video.pause()
+        const seeked = waitForVideoEvent('seeked')
+        const decodedFrame = new Promise<number>((resolve, reject) => {
+          const timeout = window.setTimeout(() => {
+            reject(new Error(`Timed out decoding video frame at ${time}s`))
+          }, 10_000)
+          video.requestVideoFrameCallback((_now, metadata) => {
+            window.clearTimeout(timeout)
+            resolve(metadata.mediaTime)
+          })
+        })
+        video.currentTime = time
+        const [, frameTime] = await Promise.all([seeked, decodedFrame])
+
+        const canvas = document.createElement('canvas')
+        canvas.width = video.videoWidth
+        canvas.height = video.videoHeight
+        const context = canvas.getContext('2d')
+        if (!context) throw new Error('Unable to allocate a video validation canvas')
+        context.drawImage(video, 0, 0)
+        context.getImageData(
+          Math.floor(canvas.width / 2),
+          Math.floor(canvas.height / 2),
+          1,
+          1,
+        )
+        return frameTime
+      }
+
+      const firstFrameTime = await decodeAt(0.1)
+      const lastFrameTime = await decodeAt(Math.max(0.1, video.duration - 0.1))
+      return {
+        width: video.videoWidth,
+        height: video.videoHeight,
+        duration: video.duration,
+        firstFrameTime,
+        lastFrameTime,
+      }
+    })
+
+    expect(decodedVideo.width).toBe(1280)
+    expect(decodedVideo.height).toBe(720)
+    expect(Math.abs(decodedVideo.duration - 5)).toBeLessThanOrEqual(2 / 24)
+    expect(decodedVideo.firstFrameTime).toBeLessThan(0.5)
+    expect(decodedVideo.lastFrameTime).toBeGreaterThan(4.5)
+
     const downloadPromise = page.waitForEvent('download')
     await downloadLink.click()
     const download = await downloadPromise
@@ -3014,6 +3868,20 @@ test.describe('Travelback App', () => {
     const mp4 = fs.readFileSync(downloadedPath)
     expect(mp4.byteLength).toBeGreaterThan(1024)
     expect(mp4.subarray(4, 8).toString('ascii')).toBe('ftyp')
+    const boxes = parseTopLevelMp4Boxes(mp4)
+    expect(boxes.at(-1)!.offset + boxes.at(-1)!.size).toBe(mp4.byteLength)
+    for (const type of ['ftyp', 'moov', 'mdat']) {
+      const box = boxes.find(candidate => candidate.type === type)
+      expect(box, `Missing top-level ${type} box`).toBeDefined()
+      expect(box!.size).toBeGreaterThan(box!.headerSize)
+    }
+
+    const inspection = await inspectMp4Video(mp4)
+    expect(inspection.codec).toBe('avc')
+    expect(inspection.codedWidth).toBe(1280)
+    expect(inspection.codedHeight).toBe(720)
+    expect(inspection.packetCount).toBe(5 * 24)
+    expect(Math.abs(inspection.duration - 5)).toBeLessThanOrEqual(2 / 24)
   })
 
   test('export panel clamps playback duration to the supported export limit', async ({ page }) => {

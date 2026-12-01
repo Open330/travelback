@@ -250,9 +250,13 @@ export function SceneRangeEditor({
       if (updateDraggingState) setDraftRange(origin)
     } else if (lastDrag) {
       cancelDraftFrame()
-      draftRangeRef.current = lastDrag
-      if (updateDraggingState) setDraftRange(lastDrag)
-      onCommitRef.current(lastDrag.start, lastDrag.end)
+      const changed = lastDrag.start !== current.originStart || lastDrag.end !== current.originEnd
+      const settledRange = changed
+        ? lastDrag
+        : { start: current.originStart, end: current.originEnd }
+      draftRangeRef.current = settledRange
+      if (updateDraggingState) setDraftRange(settledRange)
+      if (changed) onCommitRef.current(lastDrag.start, lastDrag.end)
     }
 
     if (captureTarget && capturedPointerId != null) {
@@ -508,8 +512,9 @@ function CameraParameterSlider({
     if (updatePointerState) setPointerActive(false)
 
     if (outcome === 'commit') {
-      onPreviewEndRef.current(false)
-      if (current.latestValue !== current.originValue) {
+      const changed = current.latestValue !== current.originValue
+      onPreviewEndRef.current(!changed)
+      if (changed) {
         if (updatePointerState) setDraftValue(current.latestValue)
         onCommitRef.current(current.latestValue)
       }
@@ -618,6 +623,7 @@ function SceneEditor({ scenes, onChange, onScenesCommitted, onClose, transitionD
   const [focusedInput, setFocusedInput] = useState<string | null>(null)
   const previewFrameRef = useRef<number | null>(null)
   const pendingPreviewRef = useRef<Scene | null>(null)
+  const previewAppliedRef = useRef(false)
   const onPreviewSceneRef = useRef(onPreviewScene)
   useEffect(() => { onPreviewSceneRef.current = onPreviewScene }, [onPreviewScene])
 
@@ -632,7 +638,10 @@ function SceneEditor({ scenes, onChange, onScenesCommitted, onClose, transitionD
       previewFrameRef.current = null
       const pendingPreview = pendingPreviewRef.current
       pendingPreviewRef.current = null
-      if (pendingPreview) onPreviewSceneRef.current?.(pendingPreview)
+      if (pendingPreview) {
+        previewAppliedRef.current = true
+        onPreviewSceneRef.current?.(pendingPreview)
+      }
     })
   }, [])
 
@@ -642,12 +651,15 @@ function SceneEditor({ scenes, onChange, onScenesCommitted, onClose, transitionD
       previewFrameRef.current = null
     }
     pendingPreviewRef.current = null
-    if (restoreCommittedCamera) onPreviewSceneRef.current?.(null)
+    if (restoreCommittedCamera && previewAppliedRef.current) {
+      previewAppliedRef.current = false
+      onPreviewSceneRef.current?.(null)
+    } else if (!restoreCommittedCamera) {
+      previewAppliedRef.current = false
+    }
   }, [])
 
-  useEffect(() => () => {
-    if (previewFrameRef.current != null) cancelAnimationFrame(previewFrameRef.current)
-  }, [])
+  useEffect(() => () => endPreview(true), [endPreview])
 
   const commitScenes = useCallback((nextScenes: Scene[]) => {
     const normalized = normalizeScenes(nextScenes)
@@ -822,7 +834,7 @@ function SceneEditor({ scenes, onChange, onScenesCommitted, onClose, transitionD
   }, [localizePresetScenes])
 
   return (
-    <div data-testid="scene-editor-panel" role="region" aria-labelledby="scene-editor-title" className="absolute left-4 right-4 z-20 w-auto gs flex flex-col overflow-hidden bottom-0 max-h-[70vh] rounded-b-none sm:right-auto sm:top-16 sm:w-80 sm:max-w-[calc(100vw-2rem)] sm:bottom-auto sm:rounded-[var(--r-glass)]"
+    <div id="scene-editor-panel" data-testid="scene-editor-panel" role="region" aria-labelledby="scene-editor-title" className="absolute left-4 right-4 z-20 w-auto gs flex flex-col overflow-hidden bottom-0 max-h-[70vh] rounded-b-none sm:right-auto sm:top-16 sm:w-80 sm:max-w-[calc(100vw-2rem)] sm:bottom-auto sm:rounded-[var(--r-glass)]"
       style={{ borderRadius: 'var(--r-glass)' }}
       onTouchStart={handleTouchStart} onTouchEnd={handleTouchEnd} onTouchCancel={handleTouchCancel}>
       <div className="flex items-center justify-between px-4 py-3" style={{ borderBottom: '1px solid var(--div)' }}>
