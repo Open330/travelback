@@ -466,9 +466,25 @@ test.describe('Travelback App', () => {
     await page.addInitScript(() => {
       window.localStorage.setItem('travelback-debug', '1')
       window.localStorage.setItem('travelback-timeline-hint-dismissed', '1')
+
+      // The decorative mesh animates gradient angles, which repaints the whole
+      // viewport every frame. Under the SwiftShader WebGL these runs use, that
+      // keeps every core of a 4-vCPU CI runner busy and starves the page under
+      // test, so use the app's static data-mesh="off" background instead.
+      const disableMeshAnimation = () => {
+        if (!document.documentElement) return false
+        document.documentElement.setAttribute('data-mesh', 'off')
+        return true
+      }
+      if (!disableMeshAnimation()) {
+        new MutationObserver((_, observer) => {
+          if (disableMeshAnimation()) observer.disconnect()
+        }).observe(document, { childList: true })
+      }
     })
     await page.goto('/')
     await waitForApp(page)
+    await expect(page.locator('html')).toHaveAttribute('data-mesh', 'off')
   })
 
   test('loads homepage with map container', async ({ page }) => {
