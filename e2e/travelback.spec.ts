@@ -1098,6 +1098,14 @@ test.describe('Travelback App', () => {
     const sample = page.getByRole('button', { name: 'Try with a sample trip' })
     const browse = page.getByRole('button', { name: 'Browse files to upload' })
     const status = page.locator('#fileupload-sample-status')
+    // Hovering the glass card starts its 2px lift transition. Settle it before
+    // the baseline so only the pending state can move Browse; otherwise a slow
+    // runner measures the lift midway and reports a false layout shift.
+    await sample.hover()
+    await expect.poll(() => card.evaluate(element => element.matches(':hover'))).toBe(true)
+    await card.evaluate(async element => {
+      await Promise.all(element.getAnimations().map(animation => animation.finished))
+    })
     const browseBefore = await browse.boundingBox()
     if (!browseBefore) throw new Error('Missing Browse geometry before sample loading')
     await sample.click()
